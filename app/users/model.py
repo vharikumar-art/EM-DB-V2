@@ -41,6 +41,7 @@ def build_user_document(
         "role": role.value,
         "status": status.value,
         "branch": branch or None,
+        "user_last_login": None,
         "createdAt": now,
         "updatedAt": now,
     }

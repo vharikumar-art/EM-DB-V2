@@ -34,6 +34,7 @@ class UserOut(BaseModel):
     role: UserRole
     status: UserStatus
     branch: str | None = None
+    user_last_login: str | None = None
     createdAt: str | None = None
     updatedAt: str | None = None
 

@@ -147,6 +147,8 @@ class CampaignOut(BaseModel):
     startedAtDisplay: str | None = None
     completedAt: str | None = None
     pausedAt: str | None = None
+    pausedByName: str | None = None
+    pauseReason: str | None = None
     createdAt: str | None = None
     updatedAt: str | None = None
     # Scheduling fields

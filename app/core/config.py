@@ -41,6 +41,15 @@ class Settings(BaseSettings):
 
     RATE_LIMIT_PER_MINUTE: int = 100
 
+    GROQ_MODEL: str = "llama3-70b-8192"
+    GROQ_API_KEY: str = "change-this-to-a-random-groq-api-key"
+
+    QDRANT_API_KEY: str = "change-this-to-a-random-qdrant-api-key"
+    QDRANT_COLLECTION_NAME: str = "email_marketing_knowledge"
+    QDRANT_URL: str = "http://localhost:6333"
+    CHATBOT_REDIS_DEV_PREFIX: str = "chatbot:development"
+    CHATBOT_REDIS_PROD_PREFIX: str = "chatbot:production"
+
     @property
     def profile_picture_storage_path(self) -> Path:
         path = Path(self.PROFILE_PICTURE_STORAGE_DIR)
@@ -81,6 +90,11 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+    @property
+    def chatbot_redis_prefix(self) -> str:
+        if self.ENV.strip().casefold() == "production":
+            return self.CHATBOT_REDIS_PROD_PREFIX
 
+        return self.CHATBOT_REDIS_DEV_PREFIX
 
 settings = Settings()

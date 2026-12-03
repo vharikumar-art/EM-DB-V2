@@ -23,13 +23,13 @@ def mock_collections():
         mock_campaigns = AsyncMock()
         mock_profiles = AsyncMock()
         mock_profile_emails = AsyncMock()
-        
+
         def side_effect(name):
             if name == "campaigns": return mock_campaigns
             if name == "profiles": return mock_profiles
             if name == "profile_emails": return mock_profile_emails
             return AsyncMock()
-            
+
         mock_get_col.side_effect = side_effect
         yield mock_campaigns, mock_profiles, mock_profile_emails
 
@@ -43,7 +43,7 @@ def mock_collections():
 )
 async def test_smtp_errors_fail_campaign(mock_collections, smtp_error):
     mock_campaigns, mock_profiles, mock_profile_emails = mock_collections
-    
+
     # Mock campaign document
     mock_campaigns.find_one.return_value = {
         "_id": "507f1f77bcf86cd799439011",
@@ -54,7 +54,7 @@ async def test_smtp_errors_fail_campaign(mock_collections, smtp_error):
         "recurrenceType": "once",
         "campaignName": "Test Campaign"
     }
-    
+
     # Mock profile document
     mock_profiles.find_one.return_value = {
         "_id": "507f1f77bcf86cd799439012",
@@ -63,7 +63,7 @@ async def test_smtp_errors_fail_campaign(mock_collections, smtp_error):
         "templates": [{"id": "t1", "subject": "Hello", "body": "World"}],
         "sendingOptions": {"delayMin": 0, "delayMax": 0}
     }
-    
+
     # Mock credentials
     with patch("app.campaign_engine.worker.get_credentials_for_send", new_callable=AsyncMock) as mock_creds:
         mock_creds.return_value = {
@@ -74,7 +74,7 @@ async def test_smtp_errors_fail_campaign(mock_collections, smtp_error):
             "smtpPort": 587,
             "useTls": True
         }
-        
+
         # Mock pe_service
         with patch("app.campaign_engine.worker.pe_service") as mock_pe:
             mock_pe.get_sent_domain_counts_today = AsyncMock(return_value={})
@@ -86,14 +86,14 @@ async def test_smtp_errors_fail_campaign(mock_collections, smtp_error):
             mock_pe.mark_sending = AsyncMock(return_value=True)
             mock_pe.mark_pending = AsyncMock()
             mock_pe.mark_failed = AsyncMock()
-            
+
             # Mock send_email to return an SMTP-side error
             with patch("app.campaign_engine.worker.send_email", new_callable=AsyncMock) as mock_send:
                 class SendResult:
                     success = False
                     error = smtp_error
                 mock_send.return_value = SendResult()
-                
+
                 with patch("app.campaign_engine.worker.campaign_service") as mock_camp:
                     mock_camp.claim_campaign_worker = AsyncMock(return_value=True)
                     mock_camp.release_campaign_worker = AsyncMock()
@@ -174,6 +174,9 @@ async def test_immediate_campaign_daily_limit_pauses_campaign(mock_collections):
 
         await _run(campaign_id)
 
-    mock_camp.pause_campaign_worker.assert_awaited_once_with(campaign_id)
+    mock_camp.pause_campaign_worker.assert_awaited_once_with(
+        campaign_id,
+        pause_reason="campaign_daily_limit",
+    )
     mock_camp.abort_campaign.assert_not_awaited()
     mock_send.assert_not_awaited()

@@ -17,3 +17,9 @@ redis==5.3.1
 
 # Cryptography (Fernet — already pulled by python-jose but pinned explicitly)
 cryptography==44.0.3
+pypdf==3.20.0
+# For embeddings and RAG
+qdrant-client==1.3.0
+langchain-text-splitters==0.3.0
+pytest==9.1.1
+pytest-asyncio==1.5.0

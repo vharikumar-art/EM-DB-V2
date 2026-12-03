@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from app.auth.model import REVOKED_TOKENS_COLLECTION, build_revoked_token_document
 from app.auth.schema import LoginRequest, TokenPair
 from app.core.auth_state import load_active_user_auth_state
@@ -22,6 +24,10 @@ async def login(payload: LoginRequest) -> TokenPair:
         raise UnauthorizedException("This account is inactive. Contact an administrator.")
 
     user_id = str(user["_id"])
+    await get_collection("users").update_one(
+        {"_id": user["_id"]},
+        {"$set": {"user_last_login": datetime.now(timezone.utc)}},
+    )
     role = user["role"]
     access_level = user.get("accessLevel", "full")
     

@@ -41,8 +41,21 @@ async def pause_campaign(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     employee_id, is_admin = await resolve_write_employee_context(current_user, employeeId)
+    from app.users.service import get_user_by_id
+
+    actor = await get_user_by_id(current_user.user_id)
+    actor_name = actor.get("name")
+    paused_by_name = (
+        actor_name
+        if isinstance(actor_name, str) and actor_name.strip()
+        else current_user.user_id
+    )
     campaign = await service.set_status(
-        campaign_id, CampaignStatus.PAUSED, employee_id, is_admin
+        campaign_id,
+        CampaignStatus.PAUSED,
+        employee_id,
+        is_admin,
+        paused_by_name=paused_by_name,
     )
     return ApiResponse(message="Campaign paused", data=campaign)
 
@@ -252,7 +265,7 @@ async def detect_duplicates(
 ):
     """
     ADMIN ONLY: Detect duplicate campaigns for a profile.
-    
+
     Returns list of all campaigns for a profile so admin can identify
     if there are multiple campaigns with same profile (duplicates).
     """
@@ -271,11 +284,11 @@ async def consolidate_duplicates(
 ):
     """
     ADMIN ONLY: Consolidate duplicate campaigns into one.
-    
+
     - Merges counters (sent, failed, skipped) from all campaigns
     - Repoints all profile_emails to kept campaign
     - Deletes other campaigns
-    
+
     Args:
         profileId: The profile ID
         keepCampaignId: Which campaign to keep (usually most recent)

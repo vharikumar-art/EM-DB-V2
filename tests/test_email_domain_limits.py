@@ -519,8 +519,9 @@ class EmailDomainLimitTests(unittest.TestCase):
         async def set_status(_campaign_id, status, *_args, **_kwargs):
             campaign["status"] = status.value
 
-        async def pause_campaign_worker(_campaign_id):
+        async def pause_campaign_worker(_campaign_id, pause_reason):
             pause_calls.append(_campaign_id)
+            self.assertEqual(pause_reason, "recipient_domain_daily_limit")
             campaign["status"] = "paused"
 
         async def send_email(*_args, **_kwargs):
@@ -604,6 +605,105 @@ class EmailDomainLimitTests(unittest.TestCase):
         self.assertEqual(
             sum(record["sendStatus"] == "pending" for record in records), 14
         )
+
+    def test_domain_limit_defers_scheduled_recurring_campaign(self):
+        campaign_id = ObjectId()
+        profile_id = ObjectId()
+        campaign = {
+            "_id": campaign_id,
+            "profileId": str(profile_id),
+            "employeeId": "employee-1",
+            "status": "processing",
+            "recurrenceType": "daily",
+            "processingStartedAt": "2026-06-10T09:00:00Z",
+            "dailyLimit": 10,
+        }
+        profile = {
+            "_id": profile_id,
+            "profileName": "Test profile",
+            "gmailAccount": "sender@example.com",
+            "sendingOptions": {"delayMin": 0, "delayMax": 0},
+            "templates": [{"subject": "Hello", "body": "Hello"}],
+        }
+
+        class Collection:
+            def __init__(self, document):
+                self.document = document
+
+            async def find_one(self, _query):
+                return self.document
+
+            async def update_many(self, *_args, **_kwargs):
+                return SimpleNamespace(modified_count=0)
+
+        async def get_pending_batch(
+            _profile_id, _batch_size, excluded_domains=None, mail_type="draft"
+        ):
+            if excluded_domains:
+                return []
+            return [{"id": str(ObjectId()), "email": "recipient@school.example"}]
+
+        pause_campaign_worker = AsyncMock()
+        abort_campaign = AsyncMock()
+
+        with (
+            patch.object(
+                worker,
+                "get_collection",
+                side_effect=lambda name: (
+                    Collection(campaign) if name == "campaigns"
+                    else Collection(profile) if name == "profiles"
+                    else Collection({})
+                ),
+            ),
+            patch.object(
+                worker,
+                "get_email_domain_policy",
+                AsyncMock(
+                    return_value=EmailDomainPolicy(daily_send_limit_per_domain=1)
+                ),
+            ),
+            patch.object(
+                worker.pe_service,
+                "get_sent_domain_counts_today",
+                AsyncMock(return_value={"school.example": 1}),
+            ),
+            patch.object(
+                worker.pe_service, "get_pending_batch", get_pending_batch
+            ),
+            patch.object(
+                worker,
+                "get_credentials_for_send",
+                AsyncMock(return_value={
+                    "_id": "account-1",
+                    "email": "sender@example.com",
+                    "password": "secret",
+                    "smtpHost": "smtp.example.com",
+                    "smtpPort": 587,
+                    "useTls": True,
+                }),
+            ),
+            patch.object(
+                worker.campaign_service,
+                "start_campaign_worker",
+                AsyncMock(return_value=True),
+            ),
+            patch.object(
+                worker.campaign_service,
+                "is_worker_active",
+                AsyncMock(return_value=True),
+            ),
+            patch.object(
+                worker.campaign_service,
+                "pause_campaign_worker",
+                pause_campaign_worker,
+            ),
+            patch.object(worker.campaign_service, "abort_campaign", abort_campaign),
+        ):
+            asyncio.run(worker._run(str(campaign_id)))
+
+        pause_campaign_worker.assert_not_awaited()
+        abort_campaign.assert_not_awaited()
 
 
 if __name__ == "__main__":

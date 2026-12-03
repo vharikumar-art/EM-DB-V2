@@ -39,6 +39,11 @@ class FakeLogsCollection(FakeCollection):
         return FakeCursor([])
 
 
+class FakeProfileEmailsCollection(FakeCollection):
+    def aggregate(self, pipeline):
+        return FakeCursor(self.docs)
+
+
 def test_upload_history_merges_user_id_and_employee_id_logs(monkeypatch):
     user_id = "user-1"
     employee_id = "employee-1"
@@ -69,7 +74,11 @@ def test_upload_history_merges_user_id_and_employee_id_logs(monkeypatch):
             "email": "employee@example.com",
         }]),
         "employees": FakeCollection([{"_id": employee_id, "userId": user_id}]),
-        "profile_emails": FakeCollection(),
+        "profile_emails": FakeProfileEmailsCollection([{
+            "_id": employee_id,
+            "draftSentCount": 2,
+            "reminderSentCount": 3,
+        }]),
         "campaigns": FakeCollection(),
     }
     monkeypatch.setattr(service, "get_collection", lambda name: collections[name])
@@ -94,3 +103,6 @@ def test_upload_history_merges_user_id_and_employee_id_logs(monkeypatch):
         "totalDuplicate": 3,
         "totalInvalid": 2,
     }
+    assert result["todayStatus"][0]["sentCount"] == 5
+    assert result["todayStatus"][0]["draftSentCount"] == 2
+    assert result["todayStatus"][0]["reminderSentCount"] == 3

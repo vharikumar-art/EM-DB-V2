@@ -329,6 +329,7 @@ async def list_users(current_user: CurrentUser) -> list[dict]:
     docs = [doc for doc in docs if doc.get("systemAccount") != UNKNOWN_MARKER]
     users = serialize_list_users_with_password(docs)
     for user in users:
+        user.setdefault("user_last_login", None)
         user["profilePictureUrl"] = _profile_picture_url(user["id"])
     user_ids = [u["id"] for u in users]
 

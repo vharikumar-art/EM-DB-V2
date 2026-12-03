@@ -420,6 +420,7 @@ async def set_status(
     new_status: CampaignStatus,
     employee_id: str,
     is_admin: bool,
+    paused_by_name: str | None = None,
 ) -> dict:
     doc = await _get_campaign_owned(campaign_id, employee_id, is_admin)
     current = doc.get("status")
@@ -450,6 +451,8 @@ async def set_status(
     elif new_status == CampaignStatus.PAUSED:
         update["pausedAt"] = now
         update["pausedFromStatus"] = current
+        update["pauseReason"] = "manual"
+        update["pausedByName"] = paused_by_name or employee_id
     elif new_status in (CampaignStatus.COMPLETED, CampaignStatus.FAILED):
         update["completedAt"] = now
 
@@ -460,7 +463,11 @@ async def set_status(
         CampaignStatus.SCHEDULED,
         CampaignStatus.RESCHEDULED,
     ):
-        update_operation["$unset"] = {"pausedFromStatus": ""}
+        update_operation["$unset"] = {
+            "pausedFromStatus": "",
+            "pauseReason": "",
+            "pausedByName": "",
+        }
     result = await campaigns.find_one_and_update(
         {"_id": to_object_id(campaign_id), "status": current},
         update_operation,
@@ -504,7 +511,11 @@ async def resume_campaign(
         {
             "$set": update,
             "$inc": {"executionGeneration": 1},
-            "$unset": {"pausedFromStatus": ""},
+            "$unset": {
+                "pausedFromStatus": "",
+                "pauseReason": "",
+                "pausedByName": "",
+            },
         },
         return_document=True,
     )
@@ -1240,7 +1251,7 @@ async def abort_campaign(campaign_id: str, reason: str = "") -> None:
     )
 
 
-async def pause_campaign_worker(campaign_id: str) -> None:
+async def pause_campaign_worker(campaign_id: str, pause_reason: str) -> None:
     """Pause an active campaign worker without recording a failure."""
     campaigns = get_collection(COLLECTION)
     campaign_oid = to_object_id(campaign_id)
@@ -1266,8 +1277,10 @@ async def pause_campaign_worker(campaign_id: str) -> None:
                 "status": CampaignStatus.PAUSED.value,
                 "pausedAt": now,
                 "pausedFromStatus": current_status,
+                "pauseReason": pause_reason,
                 "updatedAt": now,
-            }
+            },
+            "$unset": {"pausedByName": ""},
         },
     )
 

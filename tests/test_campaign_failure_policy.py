@@ -6,8 +6,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.campaigns import scheduler, service
+from app.campaigns import router as campaigns_router
+from app.core.dependencies import CurrentUser
 from app.core.exceptions import BadRequestException
 from app.campaigns.model import CampaignStatus
+from app.users import service as user_service
 from bson import ObjectId
 
 
@@ -49,10 +52,16 @@ def test_daily_limit_pause_does_not_mark_campaign_failed(monkeypatch):
 
     monkeypatch.setattr(service, "get_collection", lambda _name: FakeCampaigns())
 
-    asyncio.run(service.pause_campaign_worker("507f1f77bcf86cd799439011"))
+    asyncio.run(
+        service.pause_campaign_worker(
+            "507f1f77bcf86cd799439011",
+            pause_reason="recipient_domain_daily_limit",
+        )
+    )
 
     assert campaign["status"] == CampaignStatus.PAUSED.value
     assert campaign["pausedFromStatus"] == CampaignStatus.RUNNING.value
+    assert campaign["pauseReason"] == "recipient_domain_daily_limit"
     assert "errorMessage" not in campaign
 
 
@@ -373,6 +382,8 @@ def test_resumed_scheduled_execution_keeps_run_progress(monkeypatch):
     )[:-3] + "Z"
     assert resumed["executionSent"] == 50
     assert "pausedFromStatus" not in resumed
+    assert "pauseReason" not in resumed
+    assert "pausedByName" not in resumed
     assert should_start_worker is True
     assert is_scheduled_execution is True
 
@@ -400,12 +411,77 @@ def test_scheduled_campaign_cannot_be_paused_before_execution(monkeypatch):
         )
 
 
+def test_manual_pause_persists_reason_and_actor_name(monkeypatch):
+    campaign_id = "507f1f77bcf86cd799439011"
+    campaign = {
+        "_id": ObjectId(campaign_id),
+        "employeeId": "employee-1",
+        "status": CampaignStatus.RUNNING.value,
+    }
+
+    async def get_owned(*_args, **_kwargs):
+        return campaign
+
+    class FakeCampaigns:
+        async def find_one_and_update(self, _query, update, **_kwargs):
+            campaign.update(update["$set"])
+            return campaign
+
+    monkeypatch.setattr(service, "_get_campaign_owned", get_owned)
+    monkeypatch.setattr(service, "get_collection", lambda _name: FakeCampaigns())
+
+    result = asyncio.run(
+        service.set_status(
+            campaign_id,
+            CampaignStatus.PAUSED,
+            "employee-1",
+            False,
+            paused_by_name="Casey Doe",
+        )
+    )
+
+    assert result["pauseReason"] == "manual"
+    assert result["pausedByName"] == "Casey Doe"
+
+
+def test_manual_pause_route_looks_up_actor_name(monkeypatch):
+    set_status = AsyncMock(return_value={"id": "campaign-1"})
+    monkeypatch.setattr(
+        campaigns_router,
+        "resolve_write_employee_context",
+        AsyncMock(return_value=("employee-1", False)),
+    )
+    monkeypatch.setattr(campaigns_router.service, "set_status", set_status)
+    monkeypatch.setattr(
+        user_service,
+        "get_user_by_id",
+        AsyncMock(return_value={"name": "Casey Doe"}),
+    )
+
+    asyncio.run(
+        campaigns_router.pause_campaign(
+            "campaign-1",
+            current_user=CurrentUser("user-1", "user"),
+        )
+    )
+
+    set_status.assert_awaited_once_with(
+        "campaign-1",
+        CampaignStatus.PAUSED,
+        "employee-1",
+        False,
+        paused_by_name="Casey Doe",
+    )
+
+
 def test_running_campaign_resume_starts_worker(monkeypatch):
     campaign = {
         "_id": ObjectId("507f1f77bcf86cd799439011"),
         "employeeId": "employee-1",
         "status": CampaignStatus.PAUSED.value,
         "pausedFromStatus": CampaignStatus.RUNNING.value,
+        "pauseReason": "manual",
+        "pausedByName": "Casey Doe",
         "startedAt": datetime.now(timezone.utc),
     }
 

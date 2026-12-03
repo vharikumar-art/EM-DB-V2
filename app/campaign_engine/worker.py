@@ -4,23 +4,23 @@ Campaign Engine Worker
 The main async send loop.  Triggered as a FastAPI BackgroundTask.
 
 Flow per campaign:
-  1. Load campaign document → load profile snapshot
-  2. Fetch SMTP credentials for the profile's gmailAccount
-  3. Fetch one batch of PENDING profile_emails
-  4. For each lead:
-       a. Mark as SENDING
-       b. Personalize subject + body (pure python replacement)
-       c. Send over SMTP
-       d. Mark SENT or FAILED
-       e. Increment campaign counters (atomic)
-       f. Push WebSocket progress notification
-       g. Sleep random delay (delayMin–delayMax seconds)
-       h. Check pause flag — if paused, exit loop (resume re-fires worker)
-  5. When no more PENDING rows → finalize campaign (COMPLETED)
+1. Load campaign document → load profile snapshot
+2. Fetch SMTP credentials for the profile's gmailAccount
+3. Fetch one batch of PENDING profile_emails
+4. For each lead:
+    a. Mark as SENDING
+    b. Personalize subject + body (pure python replacement)
+    c. Send over SMTP
+    d. Mark SENT or FAILED
+    e. Increment campaign counters (atomic)
+    f. Push WebSocket progress notification
+    g. Sleep random delay (delayMin–delayMax seconds)
+    h. Check pause flag — if paused, exit loop (resume re-fires worker)
+5. When no more PENDING rows → finalize campaign (COMPLETED)
 
 Error handling:
-  - SMTP errors → mark the recipient FAILED and fail the campaign
-  - Unhandled exception → abort campaign with error message
+- SMTP errors → mark the recipient FAILED and fail the campaign
+- Unhandled exception → abort campaign with error message
 """
 
 import asyncio
@@ -50,23 +50,23 @@ BATCH_SIZE = 50
 def select_template_weighted(templates: list[dict]) -> dict:
     """
     Select a template using weighted random selection.
-    
+
     Each template can have a 'weight' field (default 1).
     Higher weight = higher chance of selection.
-    
+
     Example:
-      [
+[
         {"id": "t1", "weight": 2, "subject": "...", "body": "..."},  # 50% chance (2/4)
         {"id": "t2", "weight": 1, "subject": "...", "body": "..."},  # 25% chance (1/4)
         {"id": "t3", "weight": 1, "subject": "...", "body": "..."},  # 25% chance (1/4)
-      ]
+]
     """
     if not templates:
         return {"id": "default", "subject": "", "body": ""}
-    
+
     if len(templates) == 1:
         return templates[0]
-    
+
     # Use random.choices with weights
     weights = [t.get("weight", 1) for t in templates]
     selected = random.choices(templates, weights=weights, k=1)[0]
@@ -302,7 +302,10 @@ async def _run(campaign_id: str) -> None:
                         daily_limit,
                     )
                     return
-                await campaign_service.pause_campaign_worker(campaign_id)
+                await campaign_service.pause_campaign_worker(
+                    campaign_id,
+                    pause_reason="campaign_daily_limit",
+                )
                 return
             logger.info("Campaign %s reached its limit with no recipients remaining.", campaign_id)
             break
@@ -325,13 +328,27 @@ async def _run(campaign_id: str) -> None:
                     profile_id, 1, mail_type=mail_type
                 )
                 if pending_batch:
+                    recurrence = campaign.get("recurrenceType", "once")
+                    if (
+                        campaign.get("processingStartedAt")
+                        and recurrence in ["daily", "weekly"]
+                    ):
+                        logger.info(
+                            "Campaign %s reached recipient-domain daily limits; "
+                            "scheduler will queue its next run.",
+                            campaign_id,
+                        )
+                        return
                     logger.info(
                         "Campaign %s paused because all remaining recipient domains "
                         "reached the daily limit of %d sends.",
                         campaign_id,
                         domain_policy.daily_send_limit_per_domain,
                     )
-                    await campaign_service.pause_campaign_worker(campaign_id)
+                    await campaign_service.pause_campaign_worker(
+                        campaign_id,
+                        pause_reason="recipient_domain_daily_limit",
+                    )
                     return
 
             recurrence = campaign.get("recurrenceType", "once")
@@ -361,7 +378,10 @@ async def _run(campaign_id: str) -> None:
                         daily_limit,
                     )
                     return
-                await campaign_service.pause_campaign_worker(campaign_id)
+                await campaign_service.pause_campaign_worker(
+                    campaign_id,
+                    pause_reason="campaign_daily_limit",
+                )
                 return
             if not await campaign_service.is_worker_active(campaign_id):
                 logger.info("Campaign %s is paused, deleted, or terminal; exiting worker", campaign_id)
@@ -410,11 +430,11 @@ async def _run(campaign_id: str) -> None:
             selected_template_id = selected_template.get("id")
             if selected_template_id is None and selected_template_index is not None:
                 selected_template_id = f"index:{selected_template_index}"
-            
+
             # Extract subject and body from template (required fields)
             subject_text = selected_template.get("subject", "").strip()
             body_text = selected_template.get("body", "").strip()
-            
+
             # Validate template has content (should never fail since we filtered above)
             if not subject_text and not body_text:
                 logger.warning(f"Campaign {campaign_id}: Selected template has no subject or body — skipping this lead.")
@@ -422,7 +442,7 @@ async def _run(campaign_id: str) -> None:
                 await campaign_service.increment_counters(campaign_id, failed=1)
                 total_failed += 1
                 continue
-            
+
             # ----------------------------------------------------------
             # Personalize with placeholders
             # ----------------------------------------------------------
@@ -486,10 +506,10 @@ async def _run(campaign_id: str) -> None:
                 "filename": att.get("filename"),
                 "filepath": att.get("filepath")
             } for att in profile.get("attachments", [])]
-            
+
             if attachments_to_send:
                 logger.info(f"Campaign {campaign_id}: Sending with {len(attachments_to_send)} attachment(s): {[a['filename'] for a in attachments_to_send]}")
-            
+
             if not await campaign_service.is_worker_active(campaign_id):
                 await pe_service.mark_pending(pe_id)
                 logger.info("Campaign %s stopped before sending %s", campaign_id, lead_email)

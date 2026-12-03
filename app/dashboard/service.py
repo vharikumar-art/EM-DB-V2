@@ -154,6 +154,127 @@ def _get_last_month_range(now: datetime) -> tuple[datetime, datetime]:
     return last_month_start, last_month_end
 
 
+def _empty_sent_type_period_counts() -> dict[str, int]:
+    return {
+        f"{period}{mail_type}Sent": 0
+        for period in ("today", "currentWeek", "lastWeek", "currentMonth", "lastMonth")
+        for mail_type in ("Draft", "Reminder")
+    }
+
+
+def _sent_date_count_expression(
+    field: str,
+    start: datetime,
+    end_exclusive: datetime,
+) -> dict:
+    return {
+        "$cond": [
+            {
+                "$and": [
+                    {"$gte": [f"${field}", start]},
+                    {"$lt": [f"${field}", end_exclusive]},
+                ]
+            },
+            1,
+            0,
+        ]
+    }
+
+
+async def _get_sent_type_period_counts(
+    employee_ids: list[str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Count draft and reminder send events for the dashboard's week/month periods."""
+    if employee_ids == []:
+        return _empty_sent_type_period_counts()
+
+    now = now or datetime.now(timezone.utc)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    periods = {
+        "today": (today_start, today_start),
+        "currentWeek": _get_current_week_range(now),
+        "lastWeek": _get_last_week_range(now),
+        "currentMonth": _get_current_month_range(now),
+        "lastMonth": _get_last_month_range(now),
+    }
+
+    group: dict = {"_id": None}
+    for period, (start, end) in periods.items():
+        end_exclusive = end + timedelta(days=1)
+        group[f"{period}DraftSent"] = {
+            "$sum": _sent_date_count_expression(
+                "draftSentDate", start, end_exclusive
+            )
+        }
+        group[f"{period}ReminderSent"] = {
+            "$sum": {
+                "$add": [
+                    _sent_date_count_expression(
+                        "reminderSentDate", start, end_exclusive
+                    ),
+                    _sent_date_count_expression(
+                        "reminder2SentDate", start, end_exclusive
+                    ),
+                ]
+            }
+        }
+
+    match = {"employeeId": {"$in": employee_ids}} if employee_ids is not None else {}
+    rows = await get_collection("profile_emails").aggregate(
+        [{"$match": match}, {"$group": group}]
+    ).to_list(length=1)
+    result = rows[0] if rows else {}
+    return {
+        key: int(result.get(key) or 0)
+        for key in _empty_sent_type_period_counts()
+    }
+
+
+async def _get_today_sent_type_counts_by_employee(
+    employee_ids: list[str],
+    today_start: datetime,
+) -> dict[str, dict[str, int]]:
+    if not employee_ids:
+        return {}
+
+    tomorrow_start = today_start + timedelta(days=1)
+    rows = await get_collection("profile_emails").aggregate(
+        [
+            {"$match": {"employeeId": {"$in": employee_ids}}},
+            {
+                "$group": {
+                    "_id": "$employeeId",
+                    "draftSentCount": {
+                        "$sum": _sent_date_count_expression(
+                            "draftSentDate", today_start, tomorrow_start
+                        )
+                    },
+                    "reminderSentCount": {
+                        "$sum": {
+                            "$add": [
+                                _sent_date_count_expression(
+                                    "reminderSentDate", today_start, tomorrow_start
+                                ),
+                                _sent_date_count_expression(
+                                    "reminder2SentDate", today_start, tomorrow_start
+                                ),
+                            ]
+                        }
+                    },
+                }
+            },
+        ]
+    ).to_list(length=None)
+    return {
+        str(row["_id"]): {
+            "draftSentCount": int(row.get("draftSentCount") or 0),
+            "reminderSentCount": int(row.get("reminderSentCount") or 0),
+        }
+        for row in rows
+    }
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Employee dashboard
 # ─────────────────────────────────────────────────────────────────────────────
@@ -289,6 +410,8 @@ async def get_employee_dashboard(employee_id: str, query: DashboardQuery) -> dic
     last_weekly_sent_res = await send_stats.aggregate(last_weekly_sent_pipeline).to_list(length=1)
     last_week_sent = last_weekly_sent_res[0]["total"] if last_weekly_sent_res else 0
 
+    sent_type_counts = await _get_sent_type_period_counts([employee_id], now)
+
     return {
         "todayUploadCount":    today_uploads,
         "last7DaysUploadCount": last_7_uploads,
@@ -305,6 +428,11 @@ async def get_employee_dashboard(employee_id: str, query: DashboardQuery) -> dic
         "lastMonthSent":       last_month_sent,
         "lastWeekSent":        last_week_sent,
         "pendingCount":        pending_total,
+        "todaySent": (
+            sent_type_counts["todayDraftSent"]
+            + sent_type_counts["todayReminderSent"]
+        ),
+        **sent_type_counts,
     }
 
 
@@ -353,7 +481,8 @@ async def get_admin_scoped_dashboard(admin_user_id: str, query: DashboardQuery) 
             "runningCampaigns": 0,
             "totalProfiles": 0,
             "activeProfiles": 0,
-
+            "todaySent": 0,
+            **_empty_sent_type_period_counts(),
         }
 
     # ── Find all employees in the same branch as this admin ──────────────────
@@ -525,6 +654,8 @@ async def get_admin_scoped_dashboard(admin_user_id: str, query: DashboardQuery) 
     last_weekly_sent_res = await send_stats.aggregate(last_weekly_sent_pipeline).to_list(length=1)
     last_week_sent = last_weekly_sent_res[0]["total"] if last_weekly_sent_res else 0
 
+    sent_type_counts = await _get_sent_type_period_counts(scope_emp_ids, now_admin)
+
     return {
         "adminOwnUploads": admin_own_uploads,
         "assignedEmployeeUploads": assigned_uploads_count,
@@ -541,6 +672,11 @@ async def get_admin_scoped_dashboard(admin_user_id: str, query: DashboardQuery) 
         "runningCampaigns": running_campaigns,
         "totalProfiles": total_profiles,
         "activeProfiles": active_profiles,
+        "todaySent": (
+            sent_type_counts["todayDraftSent"]
+            + sent_type_counts["todayReminderSent"]
+        ),
+        **sent_type_counts,
     }
 
 
@@ -655,6 +791,8 @@ async def get_admin_dashboard(query: DashboardQuery) -> dict:
     ]
     last_weekly_sent_res = await send_stats.aggregate(last_weekly_sent_pipeline).to_list(length=1)
     last_week_sent = last_weekly_sent_res[0]["total"] if last_weekly_sent_res else 0
+
+    sent_type_counts = await _get_sent_type_period_counts(now=now)
 
     # Active profiles
     active_profiles = await profiles.count_documents({"isActive": True})
@@ -824,6 +962,11 @@ async def get_admin_dashboard(query: DashboardQuery) -> dict:
         "activeEmailAccounts": total_accounts,
         "totalProfiles":       total_profiles,
         "activeProfiles":      active_profiles,
+        "todaySent": (
+            sent_type_counts["todayDraftSent"]
+            + sent_type_counts["todayReminderSent"]
+        ),
+        **sent_type_counts,
         # Overall metrics (not date-filtered)
         "overallEmailMaster":  await master.count_documents({}),
         "overallProfileEmails": await pe_col.count_documents({}),
@@ -1133,18 +1276,9 @@ async def get_upload_history(
         for r in today_upload_agg
     }
 
-    # Today's sent emails from profile_emails
-    today_sent_agg = await pe_col.aggregate([
-        {
-            "$match": {
-                "sendStatus": "sent",
-                "sentDate": {"$gte": today_start},
-                "employeeId": {"$in": emp_ids_for_today},
-            }
-        },
-        {"$group": {"_id": "$employeeId", "sentCount": {"$sum": 1}}},
-    ]).to_list(None)
-    today_sent_map = {r["_id"]: r["sentCount"] for r in today_sent_agg}
+    today_sent_type_map = await _get_today_sent_type_counts_by_employee(
+        emp_ids_for_today, today_start
+    )
 
     # Running campaigns (not date-filtered — current live status)
     running_agg = await campaigns_col.aggregate([
@@ -1167,6 +1301,9 @@ async def get_upload_history(
         dp       = up_stats.get("duplicateCount", 0)
         inv      = max(0, up - uq - dp)
         eid      = user_to_emp.get(uid, uid)   # employees._id (fallback to userId)
+        sent_stats = today_sent_type_map.get(eid, {})
+        draft_sent = sent_stats.get("draftSentCount", 0)
+        reminder_sent = sent_stats.get("reminderSentCount", 0)
 
         today_status.append({
             "employeeId":      uid,
@@ -1177,6 +1314,9 @@ async def get_upload_history(
             "duplicateCount":  dp,
             "invalidCount":    inv,
             "uploadEvents":    up_stats.get("uploadEvents", 0),
+            "sentCount":       draft_sent + reminder_sent,
+            "draftSentCount":  draft_sent,
+            "reminderSentCount": reminder_sent,
             "runningCampaigns": running_map.get(eid, 0),
         })
 
