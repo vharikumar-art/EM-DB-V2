@@ -92,6 +92,48 @@ def ingest_documents(documents: list[Document]) ->list[str]:
 
     return document_ids
 
+
+def delete_source_documents(source: str, category: str | None = None) -> int:
+    """
+    Delete all stored chunks for a document source.
+    """
+    client = get_qdrant_client()
+    collection_name = settings.QDRANT_COLLECTION_NAME
+
+    if not client.collection_exists(collection_name):
+        return 0
+
+    client.create_payload_index(
+        collection_name=collection_name,
+        field_name="metadata.source",
+        field_schema=models.PayloadSchemaType.KEYWORD,
+        wait=True,
+    )
+
+    conditions = [
+        models.FieldCondition(
+            key="metadata.source",
+            match=models.MatchValue(value=source),
+        )
+    ]
+    if category:
+        conditions.append(
+            models.FieldCondition(
+                key="metadata.category",
+                match=models.MatchValue(value=category),
+            )
+        )
+
+    result = client.delete(
+        collection_name=collection_name,
+        points_selector=models.FilterSelector(
+            filter=models.Filter(must=conditions)
+        ),
+        wait=True,
+    )
+
+    return getattr(result, "status", 0) if isinstance(result, int) else 0
+
 def search_documents(
     query: str,
     limit: int = 5,

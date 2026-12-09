@@ -1225,12 +1225,16 @@ async def retry_automatic_reminder_campaign(
 
 
 async def abort_campaign(campaign_id: str, reason: str = "") -> None:
-    """Mark campaign FAILED — called when the engine hits an unrecoverable error."""
+    """Mark an attempt failed; scheduled retries are queued by the finalizer."""
     campaigns = get_collection(COLLECTION)
     doc = await campaigns.find_one({"_id": to_object_id(campaign_id)})
     if not doc:
         return
 
+    retry_pending = (
+        doc.get("processingStartedAt") is not None
+        and int(doc.get("retryCount") or 0) < int(doc.get("maxRetries") or 0)
+    )
     now = datetime.now(timezone.utc)
     await campaigns.update_one(
         {"_id": to_object_id(campaign_id)},
@@ -1243,6 +1247,9 @@ async def abort_campaign(campaign_id: str, reason: str = "") -> None:
             }
         },
     )
+
+    if retry_pending:
+        return
 
     await create_notification(
         employee_id=doc["employeeId"],

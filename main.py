@@ -128,7 +128,7 @@ app.include_router(reports_router)
 app.include_router(settings_router)
 app.include_router(notifications_router)
 app.include_router(options_router)
-# app.include_router(chatbot_router)
+app.include_router(chatbot_router)
 
 
 # ────────────────────────────────────────────────────────────────────────────

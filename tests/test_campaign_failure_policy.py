@@ -65,6 +65,38 @@ def test_daily_limit_pause_does_not_mark_campaign_failed(monkeypatch):
     assert "errorMessage" not in campaign
 
 
+def test_scheduled_abort_defers_failure_notification_until_retry_decision(monkeypatch):
+    campaign = {
+        "employeeId": "employee-1",
+        "campaignName": "Retry test",
+        "processingStartedAt": datetime.now(timezone.utc),
+        "retryCount": 0,
+        "maxRetries": 3,
+    }
+
+    class FakeCampaigns:
+        async def find_one(self, *_args, **_kwargs):
+            return campaign
+
+        async def update_one(self, _query, update):
+            campaign.update(update["$set"])
+            return SimpleNamespace(modified_count=1)
+
+    monkeypatch.setattr(service, "get_collection", lambda _name: FakeCampaigns())
+    notify = AsyncMock()
+    monkeypatch.setattr(service, "create_notification", notify)
+
+    asyncio.run(
+        service.abort_campaign(
+            "507f1f77bcf86cd799439011",
+            "SMTP error: Connection unexpectedly closed",
+        )
+    )
+
+    assert campaign["status"] == CampaignStatus.FAILED.value
+    notify.assert_not_awaited()
+
+
 def test_scheduler_does_not_complete_a_campaign_paused_by_worker(monkeypatch):
     campaign = {
         "_id": ObjectId("507f1f77bcf86cd799439011"),
@@ -512,15 +544,86 @@ def test_running_campaign_resume_starts_worker(monkeypatch):
     assert is_scheduled_execution is False
 
 
-def test_scheduled_campaign_failure_is_terminal_and_keeps_error(monkeypatch):
+def test_scheduled_campaign_failure_schedules_retry_and_requeues_failed_email(monkeypatch):
+    campaign_id = ObjectId("507f1f77bcf86cd799439011")
+    campaign = {
+        "_id": campaign_id,
+        "status": CampaignStatus.FAILED.value,
+        "processingStartedAt": datetime.now(timezone.utc),
+        "executionGeneration": 3,
+        "retryCount": 0,
+        "maxRetries": 3,
+        "profileId": "profile-1",
+        "mailType": "draft",
+        "failed": 1,
+        "pending": 4,
+        "campaignName": "Retry test",
+        "employeeId": "employee-1",
+        "errorMessage": "SMTP error: Connection unexpectedly closed",
+    }
+    email_updates = []
+
+    class FakeCampaigns:
+        async def find_one(self, *_args, **_kwargs):
+            return campaign
+
+        async def update_one(self, query, update):
+            if campaign["status"] != query["status"]:
+                return SimpleNamespace(modified_count=0)
+            if query.get("executionGeneration") != campaign["executionGeneration"]:
+                return SimpleNamespace(modified_count=0)
+            if query.get("retryCount") != campaign["retryCount"]:
+                return SimpleNamespace(modified_count=0)
+            campaign.update(update["$set"])
+            for key, value in update["$inc"].items():
+                campaign[key] = campaign.get(key, 0) + value
+            return SimpleNamespace(modified_count=1)
+
+    class FakeProfileEmails:
+        async def update_many(self, query, update):
+            email_updates.append((query, update))
+            return SimpleNamespace(modified_count=1)
+
+    monkeypatch.setattr(
+        scheduler,
+        "get_collection",
+        lambda name: (
+            FakeCampaigns() if name == "campaigns" else FakeProfileEmails()
+        ),
+    )
+    notify = AsyncMock()
+    monkeypatch.setattr(scheduler, "create_notification", notify)
+
+    asyncio.run(
+        scheduler.finalize_campaign_execution(
+            str(campaign_id),
+            success=True,
+            execution_generation=3,
+        )
+    )
+
+    assert campaign["status"] == CampaignStatus.SCHEDULED.value
+    assert campaign["scheduledFor"] > datetime.now(timezone.utc)
+    assert campaign["errorMessage"] == "SMTP error: Connection unexpectedly closed"
+    assert campaign["retryCount"] == 1
+    assert campaign["pending"] == 5
+    assert campaign["failed"] == 0
+    assert email_updates[0][0]["campaignId"] == str(campaign_id)
+    assert email_updates[0][0]["sendStatus"] == "failed"
+    assert email_updates[0][1]["$set"]["sendStatus"] == "pending"
+    assert email_updates[0][1]["$inc"]["retryCount"] == 1
+    notify.assert_awaited_once()
+    assert notify.await_args.kwargs["type"].value == "info"
+
+
+def test_scheduled_campaign_failure_is_terminal_after_retries_exhausted(monkeypatch):
     campaign_id = "507f1f77bcf86cd799439011"
     campaign = {
         "_id": campaign_id,
         "status": CampaignStatus.PROCESSING.value,
         "processingStartedAt": datetime.now(timezone.utc),
-        "retryCount": 0,
+        "retryCount": 3,
         "maxRetries": 3,
-        "scheduledFor": datetime.now(timezone.utc),
         "campaignName": "Limit test",
         "employeeId": "employee-1",
         "errorMessage": None,
@@ -550,4 +653,4 @@ def test_scheduled_campaign_failure_is_terminal_and_keeps_error(monkeypatch):
 
     assert campaign["status"] == CampaignStatus.FAILED.value
     assert campaign["errorMessage"] == "SMTP daily sending limit reached"
-    assert campaign["retryCount"] == 0
+    assert campaign["retryCount"] == 3

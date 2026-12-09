@@ -1,4 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+import asyncio
+import re
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
 from app.core.dependencies import CurrentUser, get_current_user, require_super_admin
 from app.chatbot.service import (
@@ -26,7 +30,7 @@ class ChatbotSearchRequest(BaseModel):
 async def ingest_documents_endpoint():
     return ingest_knowledge_documents([
         (
-            "app/chatbot/documents/user_guide.pdf",
+            "app/chatbot/documents/user_guide.docx",
             "guidance"
         ),
         (
@@ -34,6 +38,84 @@ async def ingest_documents_endpoint():
             "troubleshooting"
         )
     ])
+
+
+@router.post(
+    "/ingest/files",
+    dependencies=[Depends(require_super_admin)]
+)
+async def ingest_uploaded_documents(
+    files: list[UploadFile] = File(...),
+    category: str = Form(...),
+):
+    if category not in {"guidance", "troubleshooting"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Category must be 'guidance' or 'troubleshooting'.",
+        )
+
+    if not files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one file is required.",
+        )
+
+    documents_directory = Path("app/chatbot/documents")
+    documents_directory.mkdir(parents=True, exist_ok=True)
+    saved_documents: list[tuple[Path, str]] = []
+
+    for uploaded_file in files:
+        original_name = Path(uploaded_file.filename or "").name
+        extension = Path(original_name).suffix.lower()
+
+        if extension not in {".pdf", ".docx"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported file type for '{original_name}'. Use PDF or DOCX.",
+            )
+
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", original_name).strip("._")
+        if not safe_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded file must have a valid filename.",
+            )
+
+        if not safe_name.lower().endswith(extension):
+            safe_name = f"{safe_name}{extension}"
+
+        contents = await uploaded_file.read()
+        if not contents:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"File '{original_name}' is empty.",
+            )
+        if len(contents) > 25 * 1024 * 1024:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File '{original_name}' exceeds the 25 MB limit.",
+            )
+
+        destination = documents_directory / safe_name
+        await asyncio.to_thread(destination.write_bytes, contents)
+        saved_documents.append((destination, category))
+
+    try:
+        result = await asyncio.to_thread(
+            ingest_knowledge_documents,
+            saved_documents,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        **result,
+        "filenames": [path.name for path, _ in saved_documents],
+        "category": category,
+    }
 
 @router.post(
     "/search",

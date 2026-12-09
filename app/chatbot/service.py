@@ -10,10 +10,14 @@ from html.parser import HTMLParser
 from pathlib import Path
 import re
 
-from app.chatbot.document_loader import load_pdf
+from app.chatbot.document_loader import load_document
 from app.chatbot.chunker import split_documents
-from app.chatbot.qdrant_store import ingest_documents, search_documents
-from app.chatbot.chain import get_chat_model
+from app.chatbot.qdrant_store import (
+    delete_source_documents,
+    ingest_documents,
+    search_documents,
+)
+from app.chatbot.chain import ainvoke_chat_model
 from app.chatbot.classifier import (
     classify_question_async,
     get_quick_conversation_response,
@@ -128,9 +132,11 @@ Use semantic elements such as <p>, <h2>, <h3>, <ul>, <ol>, <li>,
 <strong>, <em>, <code>, <pre>, and HTML table elements when appropriate.
 Do not include <html>, <head>, or <body>, attributes, styles, scripts,
 or any text outside the HTML fragment. Close every element correctly.
-Keep the layout compact and easy to scan. Use short paragraphs, and use one
-list for related steps or points. Avoid empty elements, repeated line breaks,
-blank lines between elements, and unnecessary headings or paragraphs.
+Use clear spacing with separate <p> elements for distinct ideas. Use headings
+to organize longer answers and lists for steps or related points. Bold only
+important terms, actions, field names, limits, or warnings with <strong>;
+do not bold whole paragraphs. Keep the result professional, readable, and
+concise. Avoid empty elements and repeated line breaks.
 """
 
 _EMAIL_BODY_START = re.compile(r"^(dear|hello|hi)\b", re.IGNORECASE)
@@ -152,10 +158,29 @@ def _looks_like_email_body(message: str) -> bool:
     )
 
 
+def _find_previous_email_body(conversation_history: list[dict]) -> str | None:
+    for history_message in reversed(conversation_history):
+        if history_message.get("role") != "user":
+            continue
+
+        content = history_message.get("content", "").strip()
+        if len(content) >= 120 and (
+            _EMAIL_BODY_START.search(content)
+            or _EMAIL_BODY_END.search(content)
+        ):
+            return content
+
+    return None
+
+
 def _compact_email_content(content: str) -> str:
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     lines = [line.strip() for line in normalized.split("\n")]
-    return "\n".join(line for line in lines if line)
+    compact_lines: list[str] = []
+    for line in lines:
+        if line or (compact_lines and compact_lines[-1]):
+            compact_lines.append(line)
+    return "\n".join(compact_lines).strip()
 
 
 def _contextualize_followup_question(
@@ -197,7 +222,9 @@ def ingest_knowledge_documents(pdf_documents: list[tuple[str | Path ,str]]):
     for pdf_path, category in pdf_documents:
         if category not in { "guidance", "troubleshooting"}:
             raise ValueError(f"Unsupported document category:{category}")
-        loaded_documents = load_pdf(pdf_path)
+        pdf_path = Path(pdf_path)
+        loaded_documents = load_document(pdf_path)
+        delete_source_documents(pdf_path.name, category)
 
         for document in loaded_documents:
             document.metadata["category"] = category
@@ -303,6 +330,11 @@ Rules:
 - Do not invent features, settings, or procedures.
 - Do not return raw document chunks.
 - Use only retrieved passages that directly answer the latest question.
+- Present relevant facts and instructions directly to the user. Do not mention
+  source documents, project documentation, chapters, sections, page numbers,
+  or phrases such as "according to the guide" or "the documentation says".
+- Do not repeat internal chapter outlines or attribute a developer role to the
+  user or assistant unless the user specifically asks who holds that role.
 - Never substitute instructions for a different feature; for example, a user
   creation question must not receive campaign creation steps.
 - If the retrieved information does not directly answer the question, clearly
@@ -323,7 +355,7 @@ Retrieved documents:
 
 {_HTML_OUTPUT_INSTRUCTIONS}
 """
-    response = await get_chat_model().ainvoke(prompt)
+    response = await ainvoke_chat_model(prompt)
     return str(response.content).strip()
 
 
@@ -347,9 +379,10 @@ You are a friendly assistant for an Email Marketing Management System.
   answer, transform that answer using the conversation history instead of
   treating the request as a new topic. For Tanglish, use conversational Tamil
   written in Latin letters, keep application labels in English, and preserve
-  the original instructions without adding new steps.
-- Keep other substantive answers within email marketing, SMTP, APIs,
-  programming, and the Email Marketing Management System.
+  the original MailEngine instructions without adding new steps.
+- Do not answer general technical, educational, programming, code-writing, or
+  SMTP questions. The assistant is limited to MailEngine guidance and
+  troubleshooting, email drafting, and brief social conversation.
 
 Recent conversation history:
 {history_text or "No previous conversation."}
@@ -359,7 +392,7 @@ Latest question:
 
 {_HTML_OUTPUT_INSTRUCTIONS}
 """
-    response = await get_chat_model().ainvoke(prompt)
+    response = await ainvoke_chat_model(prompt)
     return str(response.content).strip()
 
 
@@ -406,6 +439,15 @@ async def process_chat_message(
         conversation_history=history,
     )
     category = classification["category"]
+    email_state = None
+
+    if (not content or not content.strip()) and _looks_like_email_body(message):
+        email_state = await conversation_manager.get_email_state(
+            conversation_id,
+            user_id,
+        )
+        if email_state is None:
+            category = "email_improvement"
 
     subject_result = None
     content_result = None
@@ -424,14 +466,16 @@ async def process_chat_message(
             response = await generate_general_answer(message, history)
     elif category == "unsupported":
         response = (
-            "I can only assist with the Email Marketing Management System, "
-            "email marketing, and related technical topics."
+            "I can help with MailEngine features and troubleshooting, email "
+            "drafting, and brief greetings. I can't provide general "
+            "programming lessons, code examples, or SMTP tutorials."
         )
     else:
-        email_state = await conversation_manager.get_email_state(
-            conversation_id,
-            user_id,
-        )
+        if email_state is None:
+            email_state = await conversation_manager.get_email_state(
+                conversation_id,
+                user_id,
+            )
 
         if email_state is None:
             if not content or not content.strip():
@@ -439,6 +483,9 @@ async def process_chat_message(
                     content = message
                     message_is_initial_email_body = True
                 else:
+                    content = _find_previous_email_body(history)
+
+                if not content:
                     raise ValueError(
                         "Email content is required when starting email improvement."
                     )
@@ -458,7 +505,17 @@ async def process_chat_message(
                 subject_result,
                 content_result,
             )
-            response = "Restored the original email."
+            response = "<p><strong>Original email restored.</strong></p>"
+        elif message_is_initial_email_body:
+            response = (
+                "<p><strong>Email draft received.</strong></p>"
+                "<p>What would you like me to do with this email?</p>"
+                "<ul>"
+                "<li><strong>Improve the content</strong> for clarity or professionalism.</li>"
+                "<li><strong>Change the tone or format</strong>, such as making it friendlier or more concise.</li>"
+                "<li><strong>Update the subject line</strong> or review the draft.</li>"
+                "</ul>"
+            )
         elif _is_email_question(message) and not message_is_initial_email_body:
             improvement = await improve_email_content_async(
                 user_message=message,
@@ -487,8 +544,8 @@ async def process_chat_message(
                 content_result,
             )
             response = (
-                "<p><strong>Email updated.</strong> "
-                f"{escape(improvement['explanation'])}</p>"
+                "<p><strong>Email updated.</strong></p>"
+                f"<p>{escape(improvement['explanation'])}</p>"
             )
 
     response = _format_response_html(response)
@@ -517,5 +574,9 @@ async def process_chat_message(
         "category": category,
         "response": response,
         "subject": subject_result,
-        "email_content": content_result,
+        "email_content": (
+            _format_response_html(content_result)
+            if content_result is not None
+            else None
+        ),
     }

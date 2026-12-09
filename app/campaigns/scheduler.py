@@ -20,6 +20,8 @@ from app.utils.response import serialize_doc, serialize_list, to_object_id
 
 logger = logging.getLogger(__name__)
 COLLECTION = "campaigns"
+RETRY_BASE_DELAY_SECONDS = 60
+RETRY_MAX_DELAY_SECONDS = 30 * 60
 
 
 def calculate_next_run(
@@ -130,7 +132,7 @@ async def find_due_campaigns() -> list[dict]:
     Returns campaigns where:
     - status is "scheduled" or "rescheduled"
     - scheduledFor <= current_time
-    - retryCount < maxRetries (or has max retries but failed)
+    - includes failed attempts re-queued by finalize_campaign_execution
     """
     campaigns = get_collection(COLLECTION)
     now = datetime.now(timezone.utc)
@@ -283,6 +285,36 @@ async def _record_second_reminder_schedule_failure(
             "Could not persist Reminder 2 failure for campaign %s",
             campaign_id,
         )
+
+
+async def _reset_failed_campaign_emails(campaign_id: str, campaign: dict) -> int:
+    """Return failed recipients from this campaign to the queue for its retry."""
+    query: dict = {
+        "campaignId": campaign_id,
+        "profileId": campaign.get("profileId"),
+        "sendStatus": "failed",
+    }
+    mail_type = campaign.get("mailType", "draft")
+    if mail_type == "draft":
+        query["$or"] = [
+            {"mailType": "draft"},
+            {"mailType": {"$exists": False}},
+        ]
+    else:
+        query["mailType"] = mail_type
+
+    result = await get_collection("profile_emails").update_many(
+        query,
+        {
+            "$set": {
+                "sendStatus": "pending",
+                "errorMessage": None,
+                "updatedAt": datetime.now(timezone.utc),
+            },
+            "$inc": {"retryCount": 1},
+        },
+    )
+    return result.modified_count
 
 
 async def finalize_campaign_execution(
@@ -518,8 +550,90 @@ async def finalize_campaign_execution(
         )
     
     else:
-        # Campaign failed
         error_message = error_message or campaign.get("errorMessage") or "Campaign execution failed"
+        retry_count = int(campaign.get("retryCount") or 0)
+        max_retries = int(campaign.get("maxRetries") or 0)
+
+        # A failed scheduled attempt is retried by the regular scheduler, with
+        # exponential backoff. Immediate campaigns do not pass through here.
+        retryable_statuses = {
+            CampaignStatus.FAILED.value,
+            CampaignStatus.PROCESSING.value,
+            CampaignStatus.RUNNING.value,
+        }
+        if retry_count == 0 and current_status in {
+            CampaignStatus.SCHEDULED.value,
+            CampaignStatus.RESCHEDULED.value,
+        }:
+            retryable_statuses.add(current_status)
+
+        if retry_count < max_retries and current_status in retryable_statuses:
+            failed_email_count = await _reset_failed_campaign_emails(
+                campaign_id,
+                campaign,
+            )
+            retry_delay = min(
+                RETRY_BASE_DELAY_SECONDS * (2 ** retry_count),
+                RETRY_MAX_DELAY_SECONDS,
+            )
+            retry_at = now + timedelta(seconds=retry_delay)
+            retry_update: dict = {
+                "$set": {
+                    "status": CampaignStatus.SCHEDULED.value,
+                    "scheduledFor": retry_at,
+                    "completedAt": None,
+                    "executionDuration": execution_duration,
+                    "errorMessage": error_message,
+                    "updatedAt": now,
+                },
+                "$inc": {"retryCount": 1},
+            }
+            if failed_email_count:
+                failed_counter_decrement = min(
+                    failed_email_count,
+                    max(int(campaign.get("failed") or 0), 0),
+                )
+                retry_update["$inc"].update(
+                    {
+                        "pending": failed_email_count,
+                        "failed": -failed_counter_decrement,
+                    }
+                )
+
+            retry_count_filter = (
+                {"retryCount": campaign["retryCount"]}
+                if "retryCount" in campaign
+                else {"retryCount": {"$exists": False}}
+            )
+            update_result = await campaigns.update_one(
+                {
+                    "_id": to_object_id(campaign_id),
+                    **generation_filter,
+                    "status": current_status,
+                    **retry_count_filter,
+                },
+                retry_update,
+            )
+            if update_result.modified_count == 0:
+                return
+
+            await create_notification(
+                employee_id=campaign.get("employeeId"),
+                message=(
+                    f"Campaign '{campaign['campaignName']}' failed. "
+                    f"Retry {retry_count + 1} of {max_retries} is scheduled for "
+                    f"{format_utc_datetime_12_hour(retry_at)}. {error_message}"
+                ),
+                type=NotificationType.INFO,
+            )
+            return
+
+        # The worker already persisted FAILED and notified for this attempt.
+        # Avoid replacing its error details or sending a duplicate notice.
+        if current_status == CampaignStatus.FAILED.value:
+            return
+
+        # No retries remain; retain the final error on the campaign.
         update_result = await campaigns.update_one(
             {
                 "_id": to_object_id(campaign_id),

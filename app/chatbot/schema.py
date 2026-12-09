@@ -15,4 +15,7 @@ class ChatResponse(BaseModel):
     category: str
     response: str = Field(description="Sanitized HTML fragment for the assistant reply.")
     subject: str | None = None
-    email_content: str | None = None
+    email_content: str | None = Field(
+        default=None,
+        description="Sanitized HTML fragment for the improved email body.",
+    )

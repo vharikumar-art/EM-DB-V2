@@ -190,8 +190,9 @@ run and has a future `scheduledFor` time. It is not currently sending.
   after five successful sends to that domain for the profile on the current
   UTC day. Gmail recipient domains are exempt from this cap.
 - **SMTP send failure:** the attempted recipient is marked failed and the
-  campaign is marked failed with the SMTP error in `errorMessage`; the worker
-  stops rather than sending to further recipients.
+  campaign attempt records the SMTP error in `errorMessage`; the worker stops
+  rather than sending to further recipients. Scheduled campaigns retry that
+  failed recipient according to `maxRetries`.
 - **Missing profile, credentials, or usable templates:** the campaign is
   failed with a reason and an error notification.
 - **Invalid/empty selected template:** that recipient is marked failed and
@@ -201,10 +202,12 @@ run and has a future `scheduledFor` time. It is not currently sending.
   require operational cleanup.
 - **WebSocket delivery issue:** progress delivery is best-effort and does not
   stop the send loop.
-- **Retry note:** failed profile-email rows can be manually reset to pending
-  through the profile-emails retry-failed endpoint. Scheduled `maxRetries` and
-  `retryCount` are stored, but the scheduler does not automatically retry a
-  failed campaign.
+- **Scheduled retries:** failed scheduled campaigns are re-queued up to
+  `maxRetries`, with exponential backoff starting at one minute and capped at
+  30 minutes. Failed profile-email rows assigned to that campaign are returned
+  to pending before the retry. Once retries are exhausted, the campaign remains
+  failed. The profile-emails retry-failed endpoint remains a manual reset and
+  does not start a campaign.
 
 ## Persistence and notifications
 

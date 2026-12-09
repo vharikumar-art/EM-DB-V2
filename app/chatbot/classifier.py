@@ -2,7 +2,7 @@
 import json
 import re
 
-from app.chatbot.chain import get_chat_model
+from app.chatbot.chain import ainvoke_chat_model, invoke_chat_model
 
 
 _PROJECT_REFERENCE = re.compile(
@@ -20,7 +20,8 @@ _WHO_CREATED_PROJECT = re.compile(
 )
 _EMAIL_REFERENCE = re.compile(r"\b(email|template|campaign)\b", re.IGNORECASE)
 _GREETING = re.compile(
-    r"^(?:hi|hello|hey|good morning|good afternoon|good evening)"
+    r"^(?:h+i{1,3}|h+e+l+o+|h+a+l+o+|h+o+l+o+|h+l+o+|h+e+y+|hola|"
+    r"good morning|good afternoon|good evening)"
     r"(?: there)?[.! ]*$",
     re.IGNORECASE,
 )
@@ -45,11 +46,15 @@ _NAME_QUESTION = re.compile(
     re.IGNORECASE,
 )
 _LANGUAGE_REWRITE = re.compile(
-    r"\b(?:say|write|translate|convert|rewrite|reply|respond|explain|tell)\b"
+    r"\b(?:say+|write|translate|convert|rewrite|reply|respond|explain|tell)\b"
     r".{0,80}\b(?:in|as|using)\s+"
     r"(?:tanglish|thanglish|tamil|english|hindi|telugu|kannada|malayalam)\b"
     r"|\b(?:tanglish|thanglish)\b",
     re.IGNORECASE,
+)
+_SCOPE_REFUSAL = (
+    "I can help with MailEngine features and troubleshooting, email drafting, "
+    "and brief greetings."
 )
 _CONTEXTUAL_FOLLOWUP = re.compile(
     r"^(?:and\s+)?(?:what about (?:it|this|that)|how about (?:it|this|that)|"
@@ -129,12 +134,38 @@ def _is_language_rewrite_followup(
     question: str,
     conversation_history: list[dict] | None = None,
 ) -> bool:
-    has_previous_answer = any(
-        message.get("role") == "assistant"
-        and message.get("content", "").strip()
-        for message in (conversation_history or [])
+    history = conversation_history or []
+    previous_user_message = next(
+        (message for message in reversed(history) if message.get("role") == "user"),
+        None,
     )
-    return has_previous_answer and bool(_LANGUAGE_REWRITE.search(question))
+    previous_assistant_message = next(
+        (
+            message
+            for message in reversed(history)
+            if message.get("role") == "assistant"
+        ),
+        None,
+    )
+    has_previous_answer = bool(
+        previous_assistant_message
+        and previous_assistant_message.get("content", "").strip()
+    )
+    return bool(
+        has_previous_answer
+        and previous_user_message
+        and (
+            previous_user_message.get("category")
+            in {"guidance", "troubleshooting", "email_improvement"}
+            or (
+                previous_user_message.get("category") == "unsupported"
+                and previous_assistant_message
+                and _SCOPE_REFUSAL.casefold()
+                in previous_assistant_message.get("content", "").casefold()
+            )
+        )
+        and _LANGUAGE_REWRITE.search(question)
+    )
 
 
 def is_conversational_message(
@@ -193,13 +224,18 @@ as general software-development questions.
 Use when the user reports an application error, failure, unexpected behaviour, or asks how to resolve an issue within the Email Marketing Management System.
 
 3. general
-Use when the user asks general technical, educational, or informational questions related to email marketing, SMTP, APIs, programming, AI, software development, or related technologies. Also use for greetings, thanks, introductions, polite declines of help, questions about personal details such as a name the user shared in this conversation, and requests to translate or rephrase a previous answer.
+Use ONLY for brief social conversation: greetings, thanks, introductions,
+polite declines of help, and questions about personal details the user shared
+in this conversation. Do not use for technical explanations, programming,
+code examples, SMTP lessons, study notes, or general educational questions.
 
 4. email_improvement
 Use when the user wants to create, rewrite, improve, modify, personalize, shorten, expand, or optimize email content or email templates.
 
 5. unsupported
-Use when the question is unrelated to the Email Marketing Management System, email marketing, or supported technical topics.
+Use for general knowledge, learning, programming, code-writing, SMTP
+education, or any other request outside this application's features and
+email-drafting assistance.
 
 CONVERSATION CONTEXT RULES:
 
@@ -220,7 +256,8 @@ CLASSIFICATION RULES:
 - If the user provides email content and asks to rewrite, improve, modify, or optimize it, classify as email_improvement.
 - If the user asks how to use an email template feature inside the application, classify as guidance.
 - If the user reports an error while creating or sending an email campaign, classify as troubleshooting.
-- If the user asks a general question about email technology, classify as general.
+- If the user asks about SMTP, programming, code, or other technical topics
+  generally rather than about a MailEngine feature, classify as unsupported.
 - Do not generate answers, rewrite email content, or provide explanations.
 - Your only responsibility is intent classification.
 - Always return valid JSON.
@@ -291,6 +328,16 @@ def _validate_classification(question: str, response) -> dict:
     }
 
 
+def _enforce_chatbot_scope(classification: dict) -> dict:
+    if classification["category"] == "general":
+        classification = {
+            **classification,
+            "category": "unsupported",
+            "supported": False,
+        }
+    return classification
+
+
 def classify_question(
     question: str,
     conversation_history: list[dict] | None = None,
@@ -328,10 +375,10 @@ def classify_question(
                 "search_query": question,
             }
 
-    response = get_chat_model().invoke(
+    response = invoke_chat_model(
         _classification_messages(question, conversation_history)
     )
-    return _validate_classification(question, response)
+    return _enforce_chatbot_scope(_validate_classification(question, response))
 
 
 async def classify_question_async(
@@ -371,7 +418,7 @@ async def classify_question_async(
                 "search_query": question,
             }
 
-    response = await get_chat_model().ainvoke(
+    response = await ainvoke_chat_model(
         _classification_messages(question, conversation_history)
     )
-    return _validate_classification(question, response)
+    return _enforce_chatbot_scope(_validate_classification(question, response))

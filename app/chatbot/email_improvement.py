@@ -1,11 +1,18 @@
 
-from app.chatbot.chain import get_chat_model
+import re
+
+from app.chatbot.chain import ainvoke_chat_model, invoke_chat_model
 from pydantic import BaseModel, Field
+
+
+_PLACEHOLDER_PATTERN = re.compile(r"\[[^\[\]\r\n]+\]")
 
 
 class EmailImprovementResult(BaseModel):
     subject: str = Field(description="The updated email subject.")
-    email_content: str = Field(description="The updated email body only.")
+    email_content: str = Field(
+        description="The updated email body as a safe semantic HTML fragment."
+    )
     explanation: str = Field(description="A short explanation of the changes.")
 
 
@@ -54,12 +61,21 @@ Instructions:
 - Infer the requested operation from the user's natural language.
 - Support rewriting, shortening, professionalizing, friendly rewriting,
   generating alternatives, and subject-line changes.
+- Format the email body as a valid HTML fragment using separate <p> elements
+  for distinct paragraphs and <br> for intentional line breaks such as a
+  sign-off. Use <strong> sparingly to emphasize important names, actions,
+  dates, or requested next steps; never bold entire paragraphs.
+- Do not include Markdown, code fences, scripts, styles, or outer html/body
+  elements in the email body.
 - If no subject was provided, create a concise, relevant subject based only
   on the email content. Do not ask the user to provide one.
 - If the user's message is the email content itself and has no separate
   editing instruction, lightly polish it while preserving its meaning.
 - Apply follow-up instructions to the current email, not the original,
   unless the user explicitly asks to restore the original.
+- Preserve every square-bracketed placeholder exactly as written, including
+  capitalization, spacing, and punctuation. For example, keep [name] as
+  [name]; do not change it to [Name], remove it, or replace it with a value.
 - Preserve the original meaning and factual information.
 - Do not invent offers, discounts, statistics, or guarantees.
 - Avoid misleading urgency and exaggerated promotional language.
@@ -74,6 +90,18 @@ Return a clear and useful response.
     return prompt
 
 
+def _preserve_placeholder_casing(source: str, generated: str) -> str:
+    placeholders = set(_PLACEHOLDER_PATTERN.findall(source))
+    for placeholder in placeholders:
+        generated = re.sub(
+            re.escape(placeholder),
+            lambda _: placeholder,
+            generated,
+            flags=re.IGNORECASE,
+        )
+    return generated
+
+
 def _result_dict(
     response: EmailImprovementResult,
     current_subject: str | None,
@@ -81,14 +109,23 @@ def _result_dict(
     user_message: str,
     original_email: str | None,
 ) -> dict:
+    subject = _preserve_placeholder_casing(
+        current_subject or "",
+        response.subject,
+    )
+    email_content = _preserve_placeholder_casing(
+        current_email,
+        response.email_content,
+    )
+
     return {
         "original_subject": current_subject,
         "original_content": original_email or current_email,
-        "current_subject": response.subject,
-        "current_content": response.email_content,
+        "current_subject": subject,
+        "current_content": email_content,
         "user_message": user_message,
-        "subject": response.subject,
-        "email_content": response.email_content,
+        "subject": subject,
+        "email_content": email_content,
         "explanation": response.explanation,
     }
 
@@ -107,9 +144,10 @@ def improve_email_content(
         conversation_history,
         original_email,
     )
-    response = get_chat_model().with_structured_output(
-        EmailImprovementResult
-    ).invoke(prompt)
+    response = invoke_chat_model(
+        prompt,
+        output_schema=EmailImprovementResult,
+    )
 
     return _result_dict(
         response,
@@ -134,9 +172,10 @@ async def improve_email_content_async(
         conversation_history,
         original_email,
     )
-    response = await get_chat_model().with_structured_output(
-        EmailImprovementResult
-    ).ainvoke(prompt)
+    response = await ainvoke_chat_model(
+        prompt,
+        output_schema=EmailImprovementResult,
+    )
 
     return _result_dict(
         response,

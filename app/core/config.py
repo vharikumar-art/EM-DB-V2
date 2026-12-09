@@ -43,6 +43,7 @@ class Settings(BaseSettings):
 
     GROQ_MODEL: str = "llama3-70b-8192"
     GROQ_API_KEY: str = "change-this-to-a-random-groq-api-key"
+    GROQ_API_KEYS: str = ""
 
     QDRANT_API_KEY: str = "change-this-to-a-random-qdrant-api-key"
     QDRANT_COLLECTION_NAME: str = "email_marketing_knowledge"
@@ -90,6 +91,20 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+    @property
+    def groq_api_keys(self) -> tuple[str, ...]:
+        configured_keys = tuple(
+            dict.fromkeys(
+                key.strip()
+                for key in self.GROQ_API_KEYS.split(",")
+                if key.strip()
+            )
+        )
+        if configured_keys:
+            return configured_keys
+        return (self.GROQ_API_KEY.strip(),) if self.GROQ_API_KEY.strip() else ()
+
     @property
     def chatbot_redis_prefix(self) -> str:
         if self.ENV.strip().casefold() == "production":

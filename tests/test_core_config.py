@@ -44,3 +44,22 @@ def test_non_development_accepts_long_configured_secrets():
     )
 
     assert settings.ENV == "production"
+
+
+def test_groq_api_keys_are_trimmed_deduplicated_and_override_single_key():
+    settings = Settings(
+        _env_file=None,
+        GROQ_API_KEY="legacy-key",
+        GROQ_API_KEYS=" first-key, second-key,first-key,, ",
+    )
+
+    assert settings.groq_api_keys == ("first-key", "second-key")
+
+
+def test_groq_api_keys_fall_back_to_legacy_single_key():
+    settings = Settings(
+        _env_file=None,
+        GROQ_API_KEY="legacy-key",
+    )
+
+    assert settings.groq_api_keys == ("legacy-key",)
