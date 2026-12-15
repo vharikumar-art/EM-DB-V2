@@ -11,6 +11,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from app.campaigns.model import CampaignStatus
+from app.campaigns.service import WORKER_LOCK_STALE_AFTER
 from app.campaigns.time_format import format_utc_datetime_12_hour
 from app.campaign_engine.worker import run_campaign
 from app.database.mongodb import get_collection
@@ -155,6 +156,70 @@ async def find_due_campaigns() -> list[dict]:
     #    print(f"[SCHEDULER DEBUG] Campaign: {c.get('campaignName')} - scheduled for {c.get('scheduledFor')}")
     
     return due_campaigns
+
+
+async def _run_recovered_campaign(campaign_id: str) -> None:
+    try:
+        await run_campaign(campaign_id)
+    except Exception:
+        logger.exception(
+            "Could not restart stale running campaign %s",
+            campaign_id,
+        )
+
+
+async def recover_stalled_campaigns() -> int:
+    """Restart active campaigns whose worker lease has expired."""
+    campaigns = get_collection(COLLECTION)
+    stale_before = datetime.now(timezone.utc) - WORKER_LOCK_STALE_AFTER
+    cursor = campaigns.find(
+        {
+            "status": {
+                "$in": [
+                    CampaignStatus.RUNNING.value,
+                    CampaignStatus.PROCESSING.value,
+                ]
+            },
+            "$or": [
+                {"workerLock": {"$exists": False}},
+                {"workerLock": None},
+                {"workerLockAt": {"$exists": False}},
+                {"workerLockAt": None},
+                {"workerLockAt": {"$lt": stale_before}},
+            ],
+        },
+        {
+            "_id": 1,
+            "campaignName": 1,
+            "scheduledFor": 1,
+            "processingStartedAt": 1,
+            "executionGeneration": 1,
+        },
+    ).limit(100)
+
+    dispatched = 0
+    async for campaign in cursor:
+        campaign_id = str(campaign["_id"])
+        if (
+            campaign.get("processingStartedAt") is not None
+            and campaign.get("scheduledFor") is not None
+        ):
+            asyncio.create_task(
+                _execute_and_finalize(
+                    campaign_id,
+                    campaign.get("campaignName", "Campaign"),
+                    campaign.get("executionGeneration"),
+                )
+            )
+        else:
+            asyncio.create_task(_run_recovered_campaign(campaign_id))
+        logger.warning(
+            "Restarting campaign %s (%s) with a stale worker lease",
+            campaign.get("campaignName", "Unnamed campaign"),
+            campaign_id,
+        )
+        dispatched += 1
+    return dispatched
 
 
 async def transition_to_processing(campaign_id: str) -> bool:
@@ -690,7 +755,11 @@ async def _execute_and_finalize(
             )
             if (
                 not campaign
-                or campaign.get("status") != CampaignStatus.PROCESSING.value
+                or campaign.get("status")
+                not in {
+                    CampaignStatus.PROCESSING.value,
+                    CampaignStatus.RUNNING.value,
+                }
                 or campaign.get("executionGeneration") != execution_generation
             ):
                 return
@@ -737,6 +806,8 @@ async def process_scheduled_campaigns() -> dict:
     
     try:
         logger.debug("Starting scheduled campaign processing")
+
+        result.total_executed += await recover_stalled_campaigns()
         
         # Find all campaigns due for execution
         due_campaigns = await find_due_campaigns()

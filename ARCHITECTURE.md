@@ -108,6 +108,9 @@ flowchart TD
 ### Lead and profile records
 
 - Uploaded leads are stored in the shared `email_master` collection.
+- During upload, `domain` text is mapped to one label using
+  `app/utils/domain_mapping_rules.json`; `domain_group` continues through its
+  existing multi-label normalizer.
 - A profile holds filters, sender account, templates, sending options, and
   optional attachments.
 - Generating a profile list copies matching lead fields into
@@ -130,8 +133,10 @@ flowchart TD
    settings, associates the pending profile-email rows with the campaign, and
    sends the campaign ID to a FastAPI background task.
 3. The worker claims a lock so only one worker executes the campaign at a
-   time. It loads the profile and SMTP credentials, resolves templates, and
-   transitions the campaign to `running`.
+   time. A heartbeat refreshes the lease every 60 seconds; after 30 minutes
+   without a heartbeat, the scheduler re-dispatches an active campaign. It
+   loads the profile and SMTP credentials, resolves templates, and transitions
+   the campaign to `running`.
 4. The worker fetches recipients in batches, claims each row by changing it
    from `pending` to `sending`, personalizes the selected template, and sends
    through SMTP.

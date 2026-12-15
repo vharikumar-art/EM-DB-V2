@@ -12,6 +12,7 @@ from app.database.mongodb import get_collection
 from app.notifications.schema import NotificationType
 from app.notifications.service import create_notification
 from app.profile_emails.model import ProfileEmailType, SendStatus
+from app.profile_emails.service import get_campaign_sent_count_today
 from app.profiles.service import get_profile
 from app.schemas.common import PaginationParams
 from app.utils.pagination import build_paginated_response
@@ -19,6 +20,7 @@ from app.utils.response import serialize_doc, serialize_list, to_object_id
 from app.users.unknown import UNKNOWN_EMPLOYEE_ID, resolve_unknown_employee_ids
 
 COLLECTION = "campaigns"
+WORKER_LOCK_STALE_AFTER = timedelta(minutes=30)
 logger = logging.getLogger(__name__)
 ACTIVE_CAMPAIGN_STATUSES = [
     CampaignStatus.PENDING.value,
@@ -76,13 +78,15 @@ async def claim_campaign_worker(campaign_id: str, worker_token: str) -> bool:
     """Atomically allow only one worker to execute a campaign at a time."""
     campaigns = get_collection(COLLECTION)
     now = datetime.now(timezone.utc)
-    stale_before = now - timedelta(minutes=30)
+    stale_before = now - WORKER_LOCK_STALE_AFTER
     result = await campaigns.find_one_and_update(
         {
             "_id": to_object_id(campaign_id),
             "$or": [
                 {"workerLock": {"$exists": False}},
                 {"workerLock": None},
+                {"workerLockAt": {"$exists": False}},
+                {"workerLockAt": None},
                 {"workerLockAt": {"$lt": stale_before}},
             ],
         },
@@ -95,6 +99,22 @@ async def claim_campaign_worker(campaign_id: str, worker_token: str) -> bool:
         },
     )
     return result is not None
+
+
+async def refresh_campaign_worker_lock(
+    campaign_id: str,
+    worker_token: str,
+) -> bool:
+    """Refresh a worker lease only while this worker owns the campaign."""
+    now = datetime.now(timezone.utc)
+    result = await get_collection(COLLECTION).update_one(
+        {
+            "_id": to_object_id(campaign_id),
+            "workerLock": worker_token,
+        },
+        {"$set": {"workerLockAt": now}},
+    )
+    return result.modified_count == 1
 
 
 async def release_campaign_worker(campaign_id: str, worker_token: str) -> None:
@@ -499,6 +519,8 @@ async def resume_campaign(
     )
     now = datetime.now(timezone.utc)
     update: dict = {"status": new_status.value, "updatedAt": now}
+    if new_status == CampaignStatus.RUNNING:
+        update["executionSent"] = await get_campaign_sent_count_today(campaign_id)
     if new_status == CampaignStatus.RUNNING and not doc.get("startedAt"):
         update["startedAt"] = now
 
@@ -1292,11 +1314,17 @@ async def pause_campaign_worker(campaign_id: str, pause_reason: str) -> None:
     )
 
 
-async def is_worker_active(campaign_id: str) -> bool:
+async def is_worker_active(
+    campaign_id: str,
+    worker_token: str | None = None,
+) -> bool:
     """Return whether a worker may continue sending for this campaign."""
     campaigns = get_collection(COLLECTION)
+    query = {"_id": to_object_id(campaign_id)}
+    if worker_token is not None:
+        query["workerLock"] = worker_token
     doc = await campaigns.find_one(
-        {"_id": to_object_id(campaign_id)}, {"status": 1}
+        query, {"status": 1}
     )
     return doc is not None and doc.get("status") in {
         CampaignStatus.RUNNING.value,

@@ -4,6 +4,7 @@ from typing import Any
 
 import pandas as pd
 
+from app.utils.domain_mapper import map_domain
 from app.utils.email_validator import is_valid_email, normalize_email
 
 ALLOWED_DOMAIN_GROUPS: list[str] = [
@@ -544,6 +545,7 @@ def validate_and_clean_rows(df: pd.DataFrame) -> tuple[list[dict[str, Any]], lis
         if raw_domain_group == "" and "domain" in row and str(row.get("domain", "")).strip() and "fieldCategory" not in df.columns and "fieldcategory" not in df.columns and "domainGroup" not in df.columns:
             raw_domain_group = str(row.get("domain", "")).strip()
         record["domain_group"] = normalize_domain_group(raw_domain_group)
+        record["domain"] = map_domain(record.get("domain"))
 
         email_values = [email.strip() for email in raw_email.split(",") if email.strip()]
         if not email_values:

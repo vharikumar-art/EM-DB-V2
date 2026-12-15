@@ -37,6 +37,46 @@ def test_worker_active_check_stops_paused_failed_and_deleted_campaigns(monkeypat
     assert asyncio.run(service.is_worker_active(campaign_id)) is False
 
 
+def test_worker_active_check_requires_current_lease_owner(monkeypatch):
+    class FakeCampaigns:
+        async def find_one(self, query, *_args, **_kwargs):
+            if query.get("workerLock") == "worker-token":
+                return {"status": CampaignStatus.RUNNING.value}
+            return None
+
+    monkeypatch.setattr(service, "get_collection", lambda _name: FakeCampaigns())
+
+    assert asyncio.run(
+        service.is_worker_active("507f1f77bcf86cd799439011", "worker-token")
+    )
+    assert not asyncio.run(
+        service.is_worker_active("507f1f77bcf86cd799439011", "old-worker-token")
+    )
+
+
+def test_worker_lease_refresh_matches_its_owner(monkeypatch):
+    class FakeCampaigns:
+        query = None
+
+        async def update_one(self, query, update):
+            self.query = query
+            assert "workerLockAt" in update["$set"]
+            return SimpleNamespace(modified_count=1)
+
+    campaigns = FakeCampaigns()
+    monkeypatch.setattr(service, "get_collection", lambda _name: campaigns)
+
+    refreshed = asyncio.run(
+        service.refresh_campaign_worker_lock(
+            "507f1f77bcf86cd799439011",
+            "worker-token",
+        )
+    )
+
+    assert refreshed is True
+    assert campaigns.query["workerLock"] == "worker-token"
+
+
 def test_daily_limit_pause_does_not_mark_campaign_failed(monkeypatch):
     campaign = {"status": CampaignStatus.RUNNING.value}
 
@@ -512,9 +552,10 @@ def test_running_campaign_resume_starts_worker(monkeypatch):
         "employeeId": "employee-1",
         "status": CampaignStatus.PAUSED.value,
         "pausedFromStatus": CampaignStatus.RUNNING.value,
-        "pauseReason": "manual",
+        "pauseReason": "campaign_daily_limit",
         "pausedByName": "Casey Doe",
         "startedAt": datetime.now(timezone.utc),
+        "executionSent": 100,
     }
 
     class FakeCampaigns:
@@ -530,6 +571,12 @@ def test_running_campaign_resume_starts_worker(monkeypatch):
             return campaign
 
     monkeypatch.setattr(service, "get_collection", lambda _name: FakeCampaigns())
+    get_campaign_sent_count_today = AsyncMock(return_value=12)
+    monkeypatch.setattr(
+        service,
+        "get_campaign_sent_count_today",
+        get_campaign_sent_count_today,
+    )
 
     resumed, should_start_worker, is_scheduled_execution = asyncio.run(
         service.resume_campaign(
@@ -540,8 +587,12 @@ def test_running_campaign_resume_starts_worker(monkeypatch):
     )
 
     assert resumed["status"] == CampaignStatus.RUNNING.value
+    assert resumed["executionSent"] == 12
     assert should_start_worker is True
     assert is_scheduled_execution is False
+    get_campaign_sent_count_today.assert_awaited_once_with(
+        "507f1f77bcf86cd799439011"
+    )
 
 
 def test_scheduled_campaign_failure_schedules_retry_and_requeues_failed_email(monkeypatch):

@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch, AsyncMock
 
 import pytest
@@ -5,6 +6,8 @@ import pytest
 from app.campaign_engine import worker
 from app.campaign_engine.worker import _run
 from app.campaigns.model import CampaignStatus
+from app.profile_emails import service as profile_email_service
+from app.profile_emails.model import SendStatus
 from app.settings.email_domain_policy import DEFAULT_EMAIL_DOMAIN_POLICY
 
 
@@ -180,3 +183,30 @@ async def test_immediate_campaign_daily_limit_pauses_campaign(mock_collections):
     )
     mock_camp.abort_campaign.assert_not_awaited()
     mock_send.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_campaign_daily_sent_count_uses_utc_day_and_successes(monkeypatch):
+    class FakeProfileEmails:
+        query = None
+
+        async def count_documents(self, query):
+            self.query = query
+            return 12
+
+    profile_emails = FakeProfileEmails()
+    monkeypatch.setattr(
+        profile_email_service,
+        "get_collection",
+        lambda _name: profile_emails,
+    )
+
+    count = await profile_email_service.get_campaign_sent_count_today("campaign-1")
+
+    assert count == 12
+    assert profile_emails.query["campaignId"] == "campaign-1"
+    assert profile_emails.query["sendStatus"] == SendStatus.SENT.value
+    day_range = profile_emails.query["sentDate"]
+    assert day_range["$gte"].hour == 0
+    assert day_range["$gte"].minute == 0
+    assert day_range["$lt"] - day_range["$gte"] == timedelta(days=1)

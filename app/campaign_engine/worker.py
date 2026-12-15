@@ -46,6 +46,7 @@ logger = logging.getLogger("campaign_engine.worker")
 
 # How many profile_emails to load per iteration (keeps memory bounded)
 BATCH_SIZE = 50
+WORKER_HEARTBEAT_SECONDS = 60
 
 def select_template_weighted(templates: list[dict]) -> dict:
     """
@@ -83,17 +84,68 @@ async def run_campaign(campaign_id: str) -> bool:
         logger.info("Campaign %s is already being processed by another worker", campaign_id)
         return False
 
+    heartbeat_task = asyncio.create_task(
+        _maintain_worker_lease(campaign_id, worker_token)
+    )
     try:
-        await _run(campaign_id)
+        await _run(campaign_id, worker_token)
     except Exception as exc:
         logger.exception("Unhandled error in campaign %s: %s", campaign_id, exc)
-        await campaign_service.abort_campaign(campaign_id, str(exc)[:300])
+        try:
+            owns_active_campaign = await campaign_service.is_worker_active(
+                campaign_id,
+                worker_token,
+            )
+        except Exception:
+            logger.exception(
+                "Could not verify worker ownership after an error in campaign %s",
+                campaign_id,
+            )
+        else:
+            if owns_active_campaign:
+                await campaign_service.abort_campaign(campaign_id, str(exc)[:300])
+            else:
+                logger.warning(
+                    "Skipping campaign %s failure update because this worker lost its lease",
+                    campaign_id,
+                )
     finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
         await campaign_service.release_campaign_worker(campaign_id, worker_token)
     return True
 
 
-async def _run(campaign_id: str) -> None:
+async def _maintain_worker_lease(campaign_id: str, worker_token: str) -> None:
+    while True:
+        await asyncio.sleep(WORKER_HEARTBEAT_SECONDS)
+        try:
+            refreshed = await campaign_service.refresh_campaign_worker_lock(
+                campaign_id,
+                worker_token,
+            )
+        except Exception:
+            logger.exception(
+                "Could not refresh worker lease for campaign %s",
+                campaign_id,
+            )
+            continue
+
+        if not refreshed:
+            logger.warning(
+                "Worker lease lost for campaign %s; worker will stop at its next checkpoint",
+                campaign_id,
+            )
+            return
+
+
+async def _run(
+    campaign_id: str,
+    worker_token: str | None = None,
+) -> None:
     # ------------------------------------------------------------------
     # 1. Load campaign + profile
     # ------------------------------------------------------------------
@@ -115,6 +167,11 @@ async def _run(campaign_id: str) -> None:
     profile_id: str = campaign["profileId"]
     employee_id: str = campaign["employeeId"]
     mail_type: str = campaign.get("mailType", "draft")
+
+    async def worker_is_active() -> bool:
+        if worker_token is None:
+            return await campaign_service.is_worker_active(campaign_id)
+        return await campaign_service.is_worker_active(campaign_id, worker_token)
 
     # Load live profile (subject/body/signature/sendingOptions/promptSettings)
     profiles_col = get_collection("profiles")
@@ -156,7 +213,7 @@ async def _run(campaign_id: str) -> None:
         if not await campaign_service.start_campaign_worker(campaign_id):
             logger.info("Campaign %s stopped before worker startup", campaign_id)
             return
-    if not await campaign_service.is_worker_active(campaign_id):
+    if not await worker_is_active():
         logger.info("Campaign %s is no longer active; worker will not send", campaign_id)
         return
 
@@ -287,7 +344,7 @@ async def _run(campaign_id: str) -> None:
     }
 
     while True:
-        if not await campaign_service.is_worker_active(campaign_id):
+        if not await worker_is_active():
             logger.info("Campaign %s is paused, deleted, or terminal; exiting worker", campaign_id)
             return
 
@@ -364,7 +421,7 @@ async def _run(campaign_id: str) -> None:
             break
 
         for pe in batch:
-            if not await campaign_service.is_worker_active(campaign_id):
+            if not await worker_is_active():
                 logger.info("Campaign %s is paused, deleted, or terminal; exiting worker", campaign_id)
                 return
 
@@ -622,6 +679,12 @@ async def _run(campaign_id: str) -> None:
     # ------------------------------------------------------------------
     # 5. Finalize
     # ------------------------------------------------------------------
+    if not await worker_is_active():
+        logger.info(
+            "Campaign %s worker lease was lost before finalization",
+            campaign_id,
+        )
+        return
     await campaign_service.finalize_campaign(campaign_id)
     logger.info(
         "Campaign %s completed — sent=%d, failed=%d",

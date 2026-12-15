@@ -141,12 +141,13 @@ The root health check is `GET /health`; it returns a service-health response and
 ### Campaign execution lifecycle
 
 - Immediate campaign start creates a campaign record, then schedules `run_campaign(campaign_id)` as a FastAPI background task.
-- The worker claims a campaign with a worker token before processing to prevent concurrent workers from handling the same campaign.
+- The worker claims a campaign with a worker token before processing, periodically refreshes its lease, and checks lease ownership before continuing.
 - Email records are processed in batches, personalized, sent, and updated with outcome/counter information.
 - Pause and resume operations update campaign state; resume queues the worker again.
+- The periodic scheduler also restarts `running` or `processing` campaigns whose worker lease is missing or has not been refreshed for 30 minutes, allowing recovery after a worker process exits unexpectedly.
 - Scheduled campaigns are queried by due time and transitioned atomically before execution.
 
-FastAPI background tasks run inside the API process. They are not persisted independently from that process; a process restart can interrupt in-flight work. For multi-instance production deployment, review scheduling and worker coordination before scaling horizontally.
+FastAPI background tasks run inside the API process and are not persisted independently from that process. The worker lease heartbeat and scheduler recovery allow interrupted campaigns to resume after the lease expires, but do not replace a durable task queue. For multi-instance production deployment, review scheduling and worker coordination before scaling horizontally.
 
 ## 5. Source tree and module responsibilities
 
@@ -275,7 +276,7 @@ Read notifications have a TTL index configured for deletion eight hours after `r
 ### Lead upload and profile-list generation
 
 1. A client uploads lead data through the `/email-master` API.
-2. The email-master service parses supported tabular input, validates email data, normalizes fields, and records upload attribution/batch information.
+2. The email-master service parses supported tabular input, validates email data, maps `domain` through `app/utils/domain_mapping_rules.json`, normalizes `domain_group` separately, and records upload attribution/batch information.
 3. Profiles store filter definitions and sending configuration.
 4. Profile email generation selects matching master records and creates denormalized working rows in `profile_emails`.
 5. Campaign execution mutates the working rows' send state; the master collection contains the reference/source record and usage/reply tracking.

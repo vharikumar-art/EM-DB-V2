@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
 
@@ -741,6 +741,21 @@ async def get_sent_domain_counts_today(profile_id: str) -> dict[str, int]:
             key = domain[1].casefold()
             counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+async def get_campaign_sent_count_today(campaign_id: str) -> int:
+    """Count this campaign's successfully sent emails today (UTC)."""
+    now = datetime.now(timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow = day_start + timedelta(days=1)
+    col = get_collection(COLLECTION)
+    return await col.count_documents(
+        {
+            "campaignId": campaign_id,
+            "sendStatus": SendStatus.SENT.value,
+            "sentDate": {"$gte": day_start, "$lt": tomorrow},
+        }
+    )
 
 
 async def mark_sending(profile_email_id: str) -> bool:
