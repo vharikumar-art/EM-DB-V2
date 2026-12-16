@@ -21,6 +21,10 @@ class DomainClassifier:
         self.generic = compile_rules(config.get("generic", []))
         strip_prefixes = config.get("strip_prefixes")
         self.strip = re.compile(strip_prefixes) if strip_prefixes else None
+        url_pattern = config.get("url_pattern")
+        self.url_pattern = (
+            re.compile(url_pattern, re.IGNORECASE) if url_pattern else None
+        )
         unspecified_pattern = config.get("unspecified_pattern")
         self.unspecified = (
             re.compile(unspecified_pattern) if unspecified_pattern else None
@@ -65,7 +69,11 @@ def get_domain_classifier() -> DomainClassifier:
 
 
 def map_domain(text: str | None) -> str:
-    label, _, confidence = get_domain_classifier().classify(text)
+    classifier = get_domain_classifier()
+    if text and classifier.url_pattern and classifier.url_pattern.search(text):
+        return ""
+
+    label, _, confidence = classifier.classify(text)
     if confidence == "none":
         return text.strip() if text else ""
     return label

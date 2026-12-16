@@ -74,6 +74,62 @@ def test_domain_classifier_uses_weak_fallback_for_generic_terms():
     )
 
 
+def test_domain_classifier_handles_concatenated_dropdown_terms():
+    classifier = DomainClassifier()
+    expected_domains = {
+        "AGENTIC AIENERGY INTELLIGENCE": "Artificial Intelligence",
+        "BACKDOOR LEARNINGFEDERATED LEARNINGTRUSTWORTHY AI": "Machine Learning",
+        "MULTIMEDIA ANALYSISCOMPUTER VISIONCONTINUAL LEARNING": "Computer Vision",
+        "MULTIMEDIAEMOTION RECOGNITION": "Computer Vision",
+        "MULTIMEDIAMLLM": "Computer Vision",
+        "CONFORMAL PREDICTIONTRUSTWORTHY AI": "Artificial Intelligence",
+        "FUTURE INTERNETSECURITYIOT": "Networking",
+        "INTERNET OF VEHICLESINTERNET OF THINGS": "Internet of Things",
+        "CLOUDSTORAGEAI/MLBIGDATAFILESYSTEM": "Cloud Computing",
+        "DEDUPLICATIONDATA DEDUPLICATIONSTORAGESECURITY": "Database Systems",
+        "NLPLLMAI SAFETY": "Natural Language Processing",
+        "PRIVACYSECURITYIOTDTN": "Cybersecurity",
+        "SECURITYSYSTEMS": "Cybersecurity",
+        "SPEECHLLMML": "Natural Language Processing",
+        "STORAGERELIABILITYERASURE CODES": "Database Systems",
+        "SYSTEM SECURITYIOT SECURITY": "Cybersecurity",
+        "TRUSTWORTHY AILLM SAFETYAGENT SECURITY": "Artificial Intelligence",
+        "VISUAL GENERATIONAGENTIC": "Artificial Intelligence",
+        "LEARNINGNETWORK SCHEDULING": "Networking",
+    }
+
+    for text, expected_domain in expected_domains.items():
+        assert classifier.classify(text)[0] == expected_domain
+
+
+def test_domain_classifier_avoids_broad_keyword_false_matches():
+    classifier = DomainClassifier()
+
+    assert classifier.classify(
+        "MULTIMEDIA ANALYSISCOMPUTER VISION"
+    )[0] == "Computer Vision"
+    assert classifier.classify(
+        "FOREIGN POLICYINTERNATIONAL RELATIONS"
+    )[0] == "Social Sciences"
+    assert classifier.classify("DEEP LEARNINGCOMPUTER VISION")[0] == "Machine Learning"
+
+
+def test_domain_classifier_handles_real_dropdown_substring_collisions():
+    classifier = DomainClassifier()
+    expected_domains = {
+        "ACUPUNCTUREFUNCTIONAL GASTROINTESTINAL DISEASESPAINMIGRAINENEUROIMAGING": "Healthcare",
+        "ADDICTIONDECISION-MAKINGSELF-CONTROLSOCIAL MEDIABIG DATA": "Healthcare",
+        "DETONATIONRDECOMBUSTIONDEEP LEARNINGFILM COOLING": "Mechanical Engineering",
+        "GISWEB SERVICESBIG DATA": "Environmental Science",
+        "KNOWLEDGE COMPUTINGNATURAL LANGUAGE PROCESSING": "Natural Language Processing",
+        "NETWORKSDISTRIBUTED SYSTEMSALGORITHMS": "Networking",
+        "TERAHERTZNANOELECTRONICS": "Electronics",
+    }
+
+    for text, expected_domain in expected_domains.items():
+        assert classifier.classify(text)[0] == expected_domain
+
+
 def test_map_domain_preserves_unmatched_input_and_blank_values():
     raw_domain = "Department of Rare Research Discipline"
 
@@ -83,8 +139,30 @@ def test_map_domain_preserves_unmatched_input_and_blank_values():
     assert map_domain("  ") == ""
 
 
+def test_map_domain_blanks_url_values_without_changing_unspecified_behavior():
+    assert map_domain("https://scholar.google.com/citations?id=example") == ""
+    assert map_domain("Research area https://example.org/profile") == ""
+    assert map_domain("UNSPECIFIED") == "UNSPECIFIED"
+
+
 def test_upload_accepts_rows_without_a_domain_column():
     df = pd.DataFrame([{"email": "researcher@example.org"}])
+
+    valid_rows, invalid_rows = validate_and_clean_rows(df)
+
+    assert valid_rows[0]["domain"] == ""
+    assert invalid_rows == []
+
+
+def test_upload_blanks_url_domain_values():
+    df = pd.DataFrame(
+        [
+            {
+                "email": "researcher@example.org",
+                "domain": "https://scholar.google.com/citations?id=example",
+            }
+        ]
+    )
 
     valid_rows, invalid_rows = validate_and_clean_rows(df)
 
