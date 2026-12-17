@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from datetime import date, datetime, timezone
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from bson import ObjectId
 from pydantic import ValidationError
@@ -41,6 +41,14 @@ class FakeCursor:
             return next(self.iterator)
         except StopIteration:
             raise StopAsyncIteration
+
+
+class FakeAggregateCursor:
+    def __init__(self, documents):
+        self.documents = documents
+
+    async def to_list(self, length=None):
+        return self.documents if length is None else self.documents[:length]
 
 
 class FakeCollection:
@@ -374,6 +382,56 @@ class EmailMasterReplyTests(unittest.TestCase):
         self.assertEqual(
             [item["value"] for item in options["updatedTimePresets"]],
             ["last_7_days", "last_15_days", "last_30_days", "custom"],
+        )
+
+    def test_reply_stats_calculates_summary_from_single_aggregation(self):
+        class ReplyStatsCollection:
+            aggregate_calls = 0
+
+            def aggregate(self, pipeline, **kwargs):
+                self.aggregate_calls += 1
+                self.pipeline = pipeline
+                self.options = kwargs
+                return FakeAggregateCursor(
+                    [
+                        {
+                            "_id": {"markedBy": "user-1", "markedByName": "VHK"},
+                            "total": 3,
+                            "converted": 1,
+                            "other": 1,
+                        },
+                        {
+                            "_id": {"markedBy": "user-2", "markedByName": "Alex"},
+                            "total": 2,
+                            "converted": 2,
+                            "other": 0,
+                        },
+                    ]
+                )
+
+            async def count_documents(self, _query):
+                raise AssertionError("Reply stats should aggregate once")
+
+        collection = ReplyStatsCollection()
+        with (
+            patch.object(service, "get_collection", return_value=collection),
+            patch.object(
+                service,
+                "_get_user_name_and_email",
+                new_callable=AsyncMock,
+                side_effect=lambda user_id: (user_id, f"{user_id}@example.com"),
+            ),
+        ):
+            result = asyncio.run(service.get_reply_stats())
+
+        self.assertEqual(collection.aggregate_calls, 1)
+        self.assertEqual(
+            collection.options,
+            {"maxTimeMS": service.settings.MONGO_QUERY_MAX_TIME_MS},
+        )
+        self.assertEqual(
+            result["summary"],
+            {"totalReplies": 5, "convertedCount": 3, "otherCount": 1},
         )
 
     def test_update_reply_can_clear_status(self):

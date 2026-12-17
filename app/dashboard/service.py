@@ -162,22 +162,24 @@ def _empty_sent_type_period_counts() -> dict[str, int]:
     }
 
 
-def _sent_date_count_expression(
+def _sent_stats_period_sum_expression(
     field: str,
     start: datetime,
     end_exclusive: datetime,
 ) -> dict:
     return {
-        "$cond": [
-            {
-                "$and": [
-                    {"$gte": [f"${field}", start]},
-                    {"$lt": [f"${field}", end_exclusive]},
-                ]
-            },
-            1,
-            0,
-        ]
+        "$sum": {
+            "$cond": [
+                {
+                    "$and": [
+                        {"$gte": ["$date", start.strftime("%Y-%m-%d")]},
+                        {"$lt": ["$date", end_exclusive.strftime("%Y-%m-%d")]},
+                    ]
+                },
+                {"$ifNull": [f"${field}", 0]},
+                0,
+            ]
+        }
     }
 
 
@@ -200,28 +202,28 @@ async def _get_sent_type_period_counts(
     }
 
     group: dict = {"_id": None}
+    earliest_start = min(start for start, _ in periods.values())
+    latest_end_exclusive = max(
+        end + timedelta(days=1) for _, end in periods.values()
+    )
     for period, (start, end) in periods.items():
         end_exclusive = end + timedelta(days=1)
-        group[f"{period}DraftSent"] = {
-            "$sum": _sent_date_count_expression(
-                "draftSentDate", start, end_exclusive
-            )
-        }
-        group[f"{period}ReminderSent"] = {
-            "$sum": {
-                "$add": [
-                    _sent_date_count_expression(
-                        "reminderSentDate", start, end_exclusive
-                    ),
-                    _sent_date_count_expression(
-                        "reminder2SentDate", start, end_exclusive
-                    ),
-                ]
-            }
-        }
+        group[f"{period}DraftSent"] = _sent_stats_period_sum_expression(
+            "draftSentCount", start, end_exclusive
+        )
+        group[f"{period}ReminderSent"] = _sent_stats_period_sum_expression(
+            "reminderSentCount", start, end_exclusive
+        )
 
-    match = {"employeeId": {"$in": employee_ids}} if employee_ids is not None else {}
-    rows = await get_collection("profile_emails").aggregate(
+    match = {
+        "date": {
+            "$gte": earliest_start.strftime("%Y-%m-%d"),
+            "$lt": latest_end_exclusive.strftime("%Y-%m-%d"),
+        }
+    }
+    if employee_ids is not None:
+        match["employeeId"] = {"$in": employee_ids}
+    rows = await get_collection("daily_send_stats").aggregate(
         [{"$match": match}, {"$group": group}]
     ).to_list(length=1)
     result = rows[0] if rows else {}
@@ -238,29 +240,23 @@ async def _get_today_sent_type_counts_by_employee(
     if not employee_ids:
         return {}
 
-    tomorrow_start = today_start + timedelta(days=1)
-    rows = await get_collection("profile_emails").aggregate(
+    today_str = today_start.strftime("%Y-%m-%d")
+    rows = await get_collection("daily_send_stats").aggregate(
         [
-            {"$match": {"employeeId": {"$in": employee_ids}}},
+            {
+                "$match": {
+                    "employeeId": {"$in": employee_ids},
+                    "date": today_str,
+                }
+            },
             {
                 "$group": {
                     "_id": "$employeeId",
                     "draftSentCount": {
-                        "$sum": _sent_date_count_expression(
-                            "draftSentDate", today_start, tomorrow_start
-                        )
+                        "$sum": {"$ifNull": ["$draftSentCount", 0]}
                     },
                     "reminderSentCount": {
-                        "$sum": {
-                            "$add": [
-                                _sent_date_count_expression(
-                                    "reminderSentDate", today_start, tomorrow_start
-                                ),
-                                _sent_date_count_expression(
-                                    "reminder2SentDate", today_start, tomorrow_start
-                                ),
-                            ]
-                        }
+                        "$sum": {"$ifNull": ["$reminderSentCount", 0]}
                     },
                 }
             },
@@ -1245,7 +1241,6 @@ async def get_upload_history(
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    pe_col = get_collection("profile_emails")
     campaigns_col = get_collection("campaigns")
 
     all_user_ids = list(employee_set.keys())

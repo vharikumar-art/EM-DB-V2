@@ -11,6 +11,12 @@ from app.schemas.common import PaginationParams
 
 
 class EmptyCursor:
+    max_time_ms_value = None
+
+    def max_time_ms(self, _max_time_ms):
+        self.max_time_ms_value = _max_time_ms
+        return self
+
     def sort(self, *args, **kwargs):
         return self
 
@@ -30,14 +36,17 @@ class EmptyCursor:
 class RangeCollection:
     def __init__(self):
         self.query = None
+        self.cursor = None
 
-    async def count_documents(self, query):
+    async def count_documents(self, query, **kwargs):
         self.query = query
+        self.count_options = kwargs
         return 0
 
     def find(self, query):
         self.query = query
-        return EmptyCursor()
+        self.cursor = EmptyCursor()
+        return self.cursor
 
 
 class EmailMasterDateFilterTests(unittest.TestCase):
@@ -173,6 +182,49 @@ class EmailMasterDateFilterTests(unittest.TestCase):
                     tzinfo=timezone.utc,
                 ),
             },
+        )
+
+    def test_exact_filters_are_index_friendly_and_queries_are_time_bounded(self):
+        collection = RangeCollection()
+
+        async def unchanged(docs):
+            return docs
+
+        with (
+            patch.object(service, "get_collection", return_value=collection),
+            patch.object(service, "_enrich_emails_with_profile_names", unchanged),
+            patch.object(service, "_enrich_emails_with_employee_names", unchanged),
+            patch.object(service, "_enrich_uploaded_by_names_with_branch", unchanged),
+        ):
+            asyncio.run(
+                service.list_emails(
+                    PaginationParams(),
+                    country=["india", "usa"],
+                    state="tamil nadu",
+                    domain=["Engineering"],
+                    search="a+b",
+                )
+            )
+
+        self.assertEqual(collection.query["country"], {"$in": ["INDIA", "USA"]})
+        self.assertEqual(collection.query["state"], "TAMIL NADU")
+        domain_filter, search_filter = collection.query["$and"]
+        self.assertEqual(
+            domain_filter["$or"][0]["domain"],
+            {"$in": ["ENGINEERING"]},
+        )
+        self.assertNotIn("$regex", domain_filter["$or"][1]["domain_group"])
+        self.assertEqual(
+            search_filter["$or"][0]["email"]["$regex"],
+            r"a\+b",
+        )
+        self.assertEqual(
+            collection.count_options,
+            {"maxTimeMS": service.settings.MONGO_QUERY_MAX_TIME_MS},
+        )
+        self.assertEqual(
+            collection.cursor.max_time_ms_value,
+            service.settings.MONGO_QUERY_MAX_TIME_MS,
         )
 
 

@@ -22,7 +22,7 @@ class FakeCollection:
         return FakeCursor([self.result])
 
 
-def test_sent_type_period_counts_aggregates_draft_and_both_reminder_stages(monkeypatch):
+def test_sent_type_period_counts_use_dated_daily_send_stats(monkeypatch):
     counts = {
         "todayDraftSent": 10,
         "todayReminderSent": 10,
@@ -36,7 +36,13 @@ def test_sent_type_period_counts_aggregates_draft_and_both_reminder_stages(monke
         "lastMonthReminderSent": 18,
     }
     collection = FakeCollection(counts)
-    monkeypatch.setattr(service, "get_collection", lambda name: collection)
+    collection_names = []
+
+    def fake_get_collection(name):
+        collection_names.append(name)
+        return collection
+
+    monkeypatch.setattr(service, "get_collection", fake_get_collection)
     now = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
 
     result = asyncio.run(
@@ -44,34 +50,50 @@ def test_sent_type_period_counts_aggregates_draft_and_both_reminder_stages(monke
     )
 
     assert result == counts
-    assert collection.pipeline[0] == {
-        "$match": {"employeeId": {"$in": ["employee-1"]}}
+    assert collection_names == ["daily_send_stats"]
+    assert collection.pipeline[0]["$match"]["employeeId"] == {
+        "$in": ["employee-1"]
+    }
+    assert collection.pipeline[0]["$match"]["date"] == {
+        "$gte": "2026-10-26",
+        "$lt": "2026-12-26",
     }
 
     group = collection.pipeline[1]["$group"]
-    current_week_draft = group["currentWeekDraftSent"]["$sum"]["$cond"][0]["$and"]
-    assert {"$gte": ["$draftSentDate", datetime(2026, 11, 23, tzinfo=timezone.utc)]} in current_week_draft
-    assert {"$lt": ["$draftSentDate", datetime(2026, 11, 30, tzinfo=timezone.utc)]} in current_week_draft
+    assert group["currentWeekDraftSent"] == {
+        "$sum": {
+            "$cond": [
+                {
+                    "$and": [
+                        {"$gte": ["$date", "2026-11-23"]},
+                        {"$lt": ["$date", "2026-11-30"]},
+                    ]
+                },
+                {"$ifNull": ["$draftSentCount", 0]},
+                0,
+            ]
+        }
+    }
+    assert group["currentWeekReminderSent"]["$sum"]["$cond"][1] == {
+        "$ifNull": ["$reminderSentCount", 0]
+    }
 
-    today_draft = group["todayDraftSent"]["$sum"]["$cond"][0]["$and"]
-    assert {"$gte": ["$draftSentDate", datetime(2026, 11, 27, tzinfo=timezone.utc)]} in today_draft
-    assert {"$lt": ["$draftSentDate", datetime(2026, 11, 28, tzinfo=timezone.utc)]} in today_draft
 
-    current_week_reminders = group["currentWeekReminderSent"]["$sum"]["$add"]
-    reminder_fields = [
-        expression["$cond"][0]["$and"][0]["$gte"][0]
-        for expression in current_week_reminders
-    ]
-    assert reminder_fields == ["$reminderSentDate", "$reminder2SentDate"]
+def test_today_sent_type_counts_group_by_employee_from_daily_stats(monkeypatch):
+    collection = FakeCollection(
+        {
+            "_id": "employee-1",
+            "draftSentCount": 2,
+            "reminderSentCount": 3,
+        }
+    )
+    collection_names = []
 
+    def fake_get_collection(name):
+        collection_names.append(name)
+        return collection
 
-def test_today_sent_type_counts_group_by_employee_and_include_both_reminder_stages(monkeypatch):
-    collection = FakeCollection({
-        "_id": "employee-1",
-        "draftSentCount": 2,
-        "reminderSentCount": 3,
-    })
-    monkeypatch.setattr(service, "get_collection", lambda name: collection)
+    monkeypatch.setattr(service, "get_collection", fake_get_collection)
     today_start = datetime(2026, 11, 27, tzinfo=timezone.utc)
 
     result = asyncio.run(
@@ -86,12 +108,18 @@ def test_today_sent_type_counts_group_by_employee_and_include_both_reminder_stag
             "reminderSentCount": 3,
         }
     }
+    assert collection_names == ["daily_send_stats"]
     assert collection.pipeline[0] == {
-        "$match": {"employeeId": {"$in": ["employee-1"]}}
+        "$match": {
+            "employeeId": {"$in": ["employee-1"]},
+            "date": "2026-11-27",
+        }
     }
     group = collection.pipeline[1]["$group"]
-    reminder_fields = [
-        expression["$cond"][0]["$and"][0]["$gte"][0]
-        for expression in group["reminderSentCount"]["$sum"]["$add"]
-    ]
-    assert reminder_fields == ["$reminderSentDate", "$reminder2SentDate"]
+    assert group == {
+        "_id": "$employeeId",
+        "draftSentCount": {"$sum": {"$ifNull": ["$draftSentCount", 0]}},
+        "reminderSentCount": {
+            "$sum": {"$ifNull": ["$reminderSentCount", 0]}
+        },
+    }

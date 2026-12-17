@@ -28,6 +28,28 @@ class FakeCollection:
         return matching_documents()
 
 
+class FakeUploaderCollection:
+    def __init__(self, documents):
+        self.documents = documents
+
+    def find(self, query, projection=None):
+        async def matching_documents():
+            if "$or" in query:
+                user_ids = query["$or"][0]["userId"]["$in"]
+                employee_ids = query["$or"][1]["_id"]["$in"]
+                matches = [
+                    doc for doc in self.documents
+                    if doc.get("userId") in user_ids or doc.get("_id") in employee_ids
+                ]
+            else:
+                ids = query["_id"]["$in"]
+                matches = [doc for doc in self.documents if doc.get("_id") in ids]
+            for doc in matches:
+                yield doc
+
+        return matching_documents()
+
+
 def test_enriches_email_master_rows_with_current_profile_names(monkeypatch):
     first_master_id = str(ObjectId())
     second_master_id = str(ObjectId())
@@ -61,6 +83,51 @@ def test_enriches_email_master_rows_with_current_profile_names(monkeypatch):
     assert result[1]["inProfileEmails"] is False
     assert result[2]["profileNames"] == []
     assert result[2]["inProfileEmails"] is False
+
+
+def test_appends_uploader_branch_to_display_name_without_duplicates(monkeypatch):
+    user_id = ObjectId()
+    employee_id = ObjectId()
+    user_without_employee_id = ObjectId()
+    collections = {
+        "employees": FakeUploaderCollection([
+            {
+                "_id": employee_id,
+                "userId": str(user_id),
+                "branch": "Vellore",
+            },
+        ]),
+        "users": FakeUploaderCollection([
+            {
+                "_id": user_id,
+                "name": "Harikumar",
+                "branch": "Other Branch",
+            },
+            {
+                "_id": user_without_employee_id,
+                "name": "Sowmiya",
+                "branch": "Chennai",
+            },
+        ]),
+    }
+
+    def fake_get_collection(name):
+        return collections[name]
+
+    monkeypatch.setattr(service, "get_collection", fake_get_collection)
+    docs = [
+        {"uploadedBy": str(user_id), "uploadedByName": "Harikumar"},
+        {"uploadedBy": str(user_id), "uploadedByName": "Harikumar,Vellore"},
+        {"uploadedBy": str(user_without_employee_id)},
+    ]
+
+    result = asyncio.run(service._enrich_uploaded_by_names_with_branch(docs))
+
+    assert [doc["uploadedByName"] for doc in result] == [
+        "Harikumar,Vellore",
+        "Harikumar,Vellore",
+        "Sowmiya,Chennai",
+    ]
 
 
 def test_mark_used_in_profile_persists_profile_name(monkeypatch):

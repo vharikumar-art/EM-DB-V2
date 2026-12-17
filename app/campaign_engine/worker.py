@@ -612,7 +612,7 @@ async def _run(
                 await campaign_service.increment_counters(campaign_id, sent=1)
                 await record_send(account_id)
                 # ── Record in immutable daily stats (survives campaign deletion) ──
-                await record_sent(employee_id, count=1)
+                await record_sent(employee_id, count=1, mail_type=mail_type)
                 total_sent += 1
                 if (
                     recipient_domain

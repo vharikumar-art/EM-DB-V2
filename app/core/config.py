@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve .env relative to this file so the path is correct regardless of
@@ -26,6 +26,9 @@ class Settings(BaseSettings):
 
     MONGO_URI: str = "mongodb://localhost:27017"
     MONGO_DB_NAME: str = "email_marketing_db"
+    MONGO_QUERY_MAX_TIME_MS: int = Field(default=10000, gt=0)
+    MONGO_MAX_POOL_SIZE: int = Field(default=20, gt=0)
+    REQUEST_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
 
     JWT_SECRET_KEY: str = "insecure-dev-secret-change-me"
     JWT_ALGORITHM: str = "HS256"

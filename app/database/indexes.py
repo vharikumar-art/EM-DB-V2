@@ -41,6 +41,22 @@ async def create_indexes() -> None:
     await db["email_master"].create_index(
         [("hasReply", 1), ("replyMarkedAt", -1)]
     )
+    await db["email_master"].create_index(
+        [("hasReply", 1), ("replyMarkedBy", 1)],
+        name="email_master_reply_marker",
+    )
+    await db["email_master"].create_index(
+        [("replyReason", 1), ("replyMarkedBy", 1), ("replyMarkedAt", 1)],
+        name="email_master_reply_reason_marker_date",
+    )
+    await db["email_master"].create_index(
+        [("uploadedBy", 1), ("uploadedDate", 1)],
+        name="email_master_uploader_upload_date",
+    )
+    await db["email_master"].create_index(
+        [("uploadedBy", 1), ("createdAt", 1)],
+        name="email_master_uploader_created_date",
+    )
     # Compound: fast list with isDuplicate filter + sort by uploadedDate
     await db["email_master"].create_index(
         [("isDuplicate", 1), ("uploadedDate", -1)]

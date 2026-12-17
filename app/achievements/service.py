@@ -5,6 +5,7 @@ from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 
 from app.campaigns.time_format import format_campaign_time_12_hour
+from app.core.config import settings
 from app.dashboard.service import _get_current_month_range, _get_last_month_range
 from app.database.mongodb import get_collection
 from app.users.unknown import UNKNOWN_MARKER, UNKNOWN_USER_ID
@@ -154,7 +155,8 @@ async def _aggregate_counts(
         [
             {"$match": match},
             {"$group": {"_id": f"${group_field}", "count": {"$sum": 1}}},
-        ]
+        ],
+        maxTimeMS=settings.MONGO_QUERY_MAX_TIME_MS,
     ).to_list(length=None)
     return {
         str(row["_id"]): int(row["count"])
@@ -333,19 +335,41 @@ async def _add_award_counts(
     branch_key: str,
     metric: str,
 ) -> list[dict]:
+    if not rows:
+        return []
+
     awards = get_collection("achievement_awards")
-    result = []
-    for row in rows:
-        times_achieved = await awards.count_documents(
+    counts = await awards.aggregate(
+        [
             {
-                "scope": scope,
-                "branchKey": branch_key,
-                "metric": metric,
-                "employeeId": row["employeeId"],
-            }
-        )
-        result.append({**row, "timesAchieved": times_achieved})
-    return result
+                "$match": {
+                    "scope": scope,
+                    "branchKey": branch_key,
+                    "metric": metric,
+                    "employeeId": {
+                        "$in": [row["employeeId"] for row in rows]
+                    },
+                }
+            },
+            {
+                "$group": {
+                    "_id": "$employeeId",
+                    "timesAchieved": {"$sum": 1},
+                }
+            },
+        ],
+        maxTimeMS=settings.MONGO_QUERY_MAX_TIME_MS,
+    ).to_list(length=None)
+    counts_by_employee = {
+        str(row["_id"]): int(row["timesAchieved"]) for row in counts
+    }
+    return [
+        {
+            **row,
+            "timesAchieved": counts_by_employee.get(row["employeeId"], 0),
+        }
+        for row in rows
+    ]
 
 
 async def get_leaderboard(

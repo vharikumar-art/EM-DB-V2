@@ -39,7 +39,7 @@ class FakeLogsCollection(FakeCollection):
         return FakeCursor([])
 
 
-class FakeProfileEmailsCollection(FakeCollection):
+class FakeDailySendStatsCollection(FakeCollection):
     def aggregate(self, pipeline):
         return FakeCursor(self.docs)
 
@@ -74,7 +74,7 @@ def test_upload_history_merges_user_id_and_employee_id_logs(monkeypatch):
             "email": "employee@example.com",
         }]),
         "employees": FakeCollection([{"_id": employee_id, "userId": user_id}]),
-        "profile_emails": FakeProfileEmailsCollection([{
+        "daily_send_stats": FakeDailySendStatsCollection([{
             "_id": employee_id,
             "draftSentCount": 2,
             "reminderSentCount": 3,

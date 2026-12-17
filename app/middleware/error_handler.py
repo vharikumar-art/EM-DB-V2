@@ -3,6 +3,7 @@ import logging
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pymongo.errors import ExecutionTimeout
 
 logger = logging.getLogger("app.errors")
 
@@ -23,6 +24,22 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "success": False,
                 "message": "Validation error",
                 "data": exc.errors(),
+            },
+        )
+
+    @app.exception_handler(ExecutionTimeout)
+    async def mongo_execution_timeout_handler(request: Request, exc: ExecutionTimeout):
+        logger.warning(
+            "MongoDB query timed out on %s %s",
+            request.method,
+            request.url.path,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            content={
+                "success": False,
+                "message": "Database query timed out",
+                "data": None,
             },
         )
 

@@ -201,7 +201,7 @@ def test_resumed_recurring_campaign_preserves_daily_limit_progress(monkeypatch):
     async def fake_record_send(account_id):
         return None
 
-    async def fake_record_sent(employee_id_arg, count):
+    async def fake_record_sent(employee_id_arg, count, mail_type):
         return None
 
     async def fake_push_progress(*args, **kwargs):

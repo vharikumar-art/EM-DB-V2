@@ -23,7 +23,11 @@ from app.logs.model import LogAction, build_log_document
 from app.notifications.schema import NotificationType
 from app.notifications.service import create_notification
 from app.schemas.common import PaginationParams
-from app.utils.csv_utils import parse_file_bytes, validate_and_clean_rows
+from app.utils.csv_utils import (
+    normalize_domain_group,
+    parse_file_bytes,
+    validate_and_clean_rows,
+)
 from app.utils.pagination import build_paginated_response
 from app.utils.response import serialize_doc, serialize_list, to_object_id
 import json
@@ -262,32 +266,35 @@ async def list_emails(
     def _vals(v) -> list[str]:
         return parse_filter_values(v)
 
-    # ── country (case-insensitive exact match) ───────────────────────────────
-    countries = _vals(country)
+    # These fields are normalized when records are ingested, so exact matches
+    # can use their indexes instead of case-insensitive regex scans.
+    countries = [value.upper() for value in _vals(country)]
     if countries:
-        country_rx = [re.compile(f"^{re.escape(c)}$", re.IGNORECASE) for c in countries]
-        query["country"] = {"$in": country_rx} if len(country_rx) > 1 else country_rx[0]
+        query["country"] = (
+            {"$in": countries} if len(countries) > 1 else countries[0]
+        )
 
-    # ── state (case-insensitive exact match) ─────────────────────────────────
-    states = _vals(state)
+    states = [value.upper() for value in _vals(state)]
     if states:
-        state_rx = [re.compile(f"^{re.escape(s)}$", re.IGNORECASE) for s in states]
-        query["state"] = {"$in": state_rx} if len(state_rx) > 1 else state_rx[0]
+        query["state"] = {"$in": states} if len(states) > 1 else states[0]
 
-    # ── domain / domain_group (case-insensitive, searches both fields) ────────
     domains = _vals(domain)
     if domains:
-        domain_rx = [re.compile(f"^{re.escape(d)}$", re.IGNORECASE) for d in domains]
-        if len(domain_rx) == 1:
-            and_clauses.append({"$or": [
-                {"domain": domain_rx[0]},
-                {"domain_group": domain_rx[0]},
-            ]})
-        else:
-            and_clauses.append({"$or": [
-                {"domain": {"$in": domain_rx}},
-                {"domain_group": {"$in": domain_rx}},
-            ]})
+        domain_groups = list(
+            dict.fromkeys(
+                group
+                for value in domains
+                for group in (normalize_domain_group(value) or [value])
+            )
+        )
+        and_clauses.append(
+            {
+                "$or": [
+                    {"domain": {"$in": [value.upper() for value in domains]}},
+                    {"domain_group": {"$in": domain_groups}},
+                ]
+            }
+        )
 
     # ── university (case-insensitive partial match) ───────────────────────────
     universities = _vals(university)
@@ -325,13 +332,14 @@ async def list_emails(
 
     # ── search (full-text across key fields) ──────────────────────────────────
     if search:
+        search_pattern = re.escape(search)
         and_clauses.append({"$or": [
-            {"email": {"$regex": search, "$options": "i"}},
-            {"fullName": {"$regex": search, "$options": "i"}},
-            {"university": {"$regex": search, "$options": "i"}},
-            {"domain": {"$regex": search, "$options": "i"}},
-            {"domain_group": {"$regex": search, "$options": "i"}},
-            {"country": {"$regex": search, "$options": "i"}},
+            {"email": {"$regex": search_pattern, "$options": "i"}},
+            {"fullName": {"$regex": search_pattern, "$options": "i"}},
+            {"university": {"$regex": search_pattern, "$options": "i"}},
+            {"domain": {"$regex": search_pattern, "$options": "i"}},
+            {"domain_group": {"$regex": search_pattern, "$options": "i"}},
+            {"country": {"$regex": search_pattern, "$options": "i"}},
         ]})
 
     # ── date filter ───────────────────────────────────────────────────────────
@@ -345,12 +353,16 @@ async def list_emails(
 
     # Use fast estimated count when there are no filters applied
     if query:
-        total = await master.count_documents(query)
+        total = await master.count_documents(
+            query,
+            maxTimeMS=settings.MONGO_QUERY_MAX_TIME_MS,
+        )
     else:
         total = await master.estimated_document_count()
 
     cursor = (
         master.find(query)
+        .max_time_ms(settings.MONGO_QUERY_MAX_TIME_MS)
         .sort("uploadedDate", -1)
         .skip(params.skip)
         .limit(params.pageSize)
@@ -360,8 +372,81 @@ async def list_emails(
     docs = await _enrich_emails_with_profile_names(docs)
     # Enrich with employee names (batch lookups — no N+1)
     docs = await _enrich_emails_with_employee_names(docs)
+    docs = await _enrich_uploaded_by_names_with_branch(docs)
 
     return build_paginated_response(docs, total, params)
+
+
+async def _enrich_uploaded_by_names_with_branch(docs: list[dict]) -> list[dict]:
+    """Append each uploader's current branch to the displayed uploader name."""
+    if not docs:
+        return docs
+
+    from bson import ObjectId
+
+    uploader_ids = {
+        str(doc.get("uploadedBy") or "").strip()
+        for doc in docs
+        if str(doc.get("uploadedBy") or "").strip()
+    }
+    object_ids = [
+        ObjectId(uploader_id)
+        for uploader_id in uploader_ids
+        if ObjectId.is_valid(uploader_id)
+    ]
+
+    employees = get_collection("employees")
+    employee_query = {
+        "$or": [
+            {"userId": {"$in": list(uploader_ids)}},
+            {"_id": {"$in": object_ids}},
+        ]
+    }
+    employee_by_uploader: dict[str, dict] = {}
+    user_ids = set(uploader_ids)
+    async for employee in employees.find(
+        employee_query, {"_id": 1, "userId": 1, "branch": 1}
+    ):
+        employee_id = str(employee.get("_id") or "")
+        user_id = str(employee.get("userId") or "")
+        if employee_id:
+            employee_by_uploader[employee_id] = employee
+        if user_id:
+            employee_by_uploader[user_id] = employee
+            user_ids.add(user_id)
+
+    user_object_ids = [
+        ObjectId(user_id)
+        for user_id in user_ids
+        if ObjectId.is_valid(user_id)
+    ]
+    users = get_collection("users")
+    user_by_id: dict[str, dict] = {}
+    async for user in users.find(
+        {"_id": {"$in": user_object_ids}},
+        {"_id": 1, "name": 1, "branch": 1},
+    ):
+        user_by_id[str(user["_id"])] = user
+
+    for doc in docs:
+        uploader_id = str(doc.get("uploadedBy") or "").strip()
+        employee = employee_by_uploader.get(uploader_id, {})
+        user_id = str(employee.get("userId") or uploader_id)
+        user = user_by_id.get(user_id, {})
+        name = str(
+            doc.get("uploadedByName") or user.get("name") or uploader_id
+        ).strip()
+        branch = str(
+            employee.get("branch") or user.get("branch") or ""
+        ).strip()
+        if branch and name:
+            existing_branch = name.rsplit(",", 1)[-1].strip()
+            if existing_branch.casefold() != branch.casefold() or "," not in name:
+                name = f"{name},{branch}"
+        if name:
+            doc["uploadedByName"] = name
+
+    return docs
 
 
 async def _enrich_emails_with_profile_names(docs: list[dict]) -> list[dict]:
@@ -537,6 +622,7 @@ async def get_email(email_id: str) -> dict:
     doc = (await _enrich_emails_with_profile_names([doc]))[0]
     # Enrich with employee name
     docs = await _enrich_emails_with_employee_names([doc])
+    docs = await _enrich_uploaded_by_names_with_branch(docs)
     return docs[0] if docs else doc
 
 
@@ -1902,10 +1988,6 @@ async def get_reply_stats(
         if marker_scope is not None:
             query["replyMarkedBy"] = {"$in": list(marker_scope)}
 
-    total_replies = await master.count_documents(query)
-    converted_count = await master.count_documents({**query, "replyReason": "converted"})
-    other_count = await master.count_documents({**query, "replyReason": "other"})
-
     pipeline = [
         {"$match": query},
         {
@@ -1926,7 +2008,13 @@ async def get_reply_stats(
         {"$sort": {"total": -1}}
     ]
 
-    results = await master.aggregate(pipeline).to_list(None)
+    results = await master.aggregate(
+        pipeline,
+        maxTimeMS=settings.MONGO_QUERY_MAX_TIME_MS,
+    ).to_list(None)
+    total_replies = sum(row["total"] for row in results)
+    converted_count = sum(row["converted"] for row in results)
+    other_count = sum(row["other"] for row in results)
 
     breakdown = []
     for r in results:

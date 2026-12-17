@@ -101,6 +101,33 @@ def test_leaderboard_points_weight_mail_and_conversions():
 
 
 @pytest.mark.anyio
+async def test_award_counts_use_one_aggregation_for_all_rows():
+    class FakeAwards:
+        pipeline = None
+
+        def aggregate(self, pipeline, **kwargs):
+            assert kwargs["maxTimeMS"] == service.settings.MONGO_QUERY_MAX_TIME_MS
+            self.pipeline = pipeline
+            return AggregateCursor(
+                [
+                    {"_id": "u1", "timesAchieved": 3},
+                    {"_id": "u2", "timesAchieved": 1},
+                ]
+            )
+
+    awards = FakeAwards()
+    rows = [{"employeeId": "u1"}, {"employeeId": "u2"}, {"employeeId": "u3"}]
+
+    with patch.object(service, "get_collection", return_value=awards):
+        result = await service._add_award_counts(rows, "branch", "north", "mail")
+
+    assert [row["timesAchieved"] for row in result] == [3, 1, 0]
+    assert awards.pipeline[0]["$match"]["employeeId"] == {
+        "$in": ["u1", "u2", "u3"]
+    }
+
+
+@pytest.mark.anyio
 async def test_archives_top_three_and_tracks_times_achieved_idempotently():
     users = [
         {"_id": "u1", "name": "Alex", "role": "employee", "branch": "North"},
@@ -126,13 +153,19 @@ async def test_archives_top_three_and_tracks_times_achieved_idempotently():
             )
 
     class FakeEmailMaster:
-        def aggregate(self, pipeline):
+        def __init__(self):
+            self.aggregate_calls = []
+
+        def aggregate(self, pipeline, **kwargs):
+            assert kwargs["maxTimeMS"] == service.settings.MONGO_QUERY_MAX_TIME_MS
             group_field = pipeline[1]["$group"]["_id"].removeprefix("$")
             counts = mail_counts if group_field == "uploadedBy" else convert_counts
+            self.aggregate_calls.append(pipeline)
             return AggregateCursor(
                 [{"_id": user_id, "count": count} for user_id, count in counts.items()]
             )
 
+    email_master = FakeEmailMaster()
     class FakeAwards:
         async def count_documents(self, query):
             return sum(
@@ -171,7 +204,7 @@ async def test_archives_top_three_and_tracks_times_achieved_idempotently():
     collections = {
         "users": FakeUsers(),
         "employees": FakeEmployees(),
-        "email_master": FakeEmailMaster(),
+        "email_master": email_master,
         "achievement_awards": FakeAwards(),
         "achievement_periods": FakePeriods(),
     }
@@ -190,6 +223,7 @@ async def test_archives_top_three_and_tracks_times_achieved_idempotently():
 
     assert first == {"periodKey": "2026-09-26", "alreadyArchived": False}
     assert second == {"periodKey": "2026-09-26", "alreadyArchived": True}
+    assert len(email_master.aggregate_calls) == 2
     global_mail = next(
         board
         for board in stored_period["leaderboards"]
