@@ -280,18 +280,18 @@ async def list_emails(
 
     domains = _vals(domain)
     if domains:
-        domain_groups = list(
-            dict.fromkeys(
-                group
-                for value in domains
-                for group in (normalize_domain_group(value) or [value])
-            )
-        )
         and_clauses.append(
             {
                 "$or": [
                     {"domain": {"$in": [value.upper() for value in domains]}},
-                    {"domain_group": {"$in": domain_groups}},
+                    *[
+                        {
+                            "domain_group": {
+                                "$all": normalize_domain_group(value) or [value]
+                            }
+                        }
+                        for value in domains
+                    ],
                 ]
             }
         )

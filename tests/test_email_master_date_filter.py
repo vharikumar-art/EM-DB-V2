@@ -201,7 +201,7 @@ class EmailMasterDateFilterTests(unittest.TestCase):
                     PaginationParams(),
                     country=["india", "usa"],
                     state="tamil nadu",
-                    domain=["Engineering"],
+                    domain=["ACTIVE NOISE CONTROL"],
                     search="a+b",
                 )
             )
@@ -211,9 +211,12 @@ class EmailMasterDateFilterTests(unittest.TestCase):
         domain_filter, search_filter = collection.query["$and"]
         self.assertEqual(
             domain_filter["$or"][0]["domain"],
-            {"$in": ["ENGINEERING"]},
+            {"$in": ["ACTIVE NOISE CONTROL"]},
         )
-        self.assertNotIn("$regex", domain_filter["$or"][1]["domain_group"])
+        self.assertEqual(
+            domain_filter["$or"][1]["domain_group"]["$all"],
+            ["Active", "Noise", "Control Systems"],
+        )
         self.assertEqual(
             search_filter["$or"][0]["email"]["$regex"],
             r"a\+b",
