@@ -12,7 +12,10 @@ mongodb = MongoDB()
 
 
 async def connect_to_mongo() -> None:
-    mongodb.client = AsyncIOMotorClient(settings.MONGO_URI)
+    mongodb.client = AsyncIOMotorClient(
+        settings.MONGO_URI,
+        maxPoolSize=settings.MONGO_MAX_POOL_SIZE,
+    )
     mongodb.db = mongodb.client[settings.MONGO_DB_NAME]
 
 

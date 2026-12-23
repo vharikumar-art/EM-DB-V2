@@ -11,6 +11,11 @@ class SendStatus(str, Enum):
     SKIPPED = "skipped"
 
 
+class ProfileEmailType(str, Enum):
+    DRAFT = "draft"
+    REMINDER = "reminder"
+
+
 def build_profile_email_document(
     profile_id: str,
     employee_id: str,
@@ -27,12 +32,18 @@ def build_profile_email_document(
         "profileId": profile_id,
         "employeeId": employee_id,
         "campaignId": campaign_id,
+        "mailType": ProfileEmailType.DRAFT.value,
         "masterEmailId": master_email_id,
         # Denormalized contact fields (snapshot at generation time)
         "fullName": record.get("fullName", ""),
         "email": record["email"],
-        "company": record.get("company", ""),
+        "university": record.get("university", ""),
+        "universityLink": record.get("universityLink", ""),
         "website": record.get("website", ""),
+        "publisher": record.get("publisher", ""),
+        "journalName": record.get("journalName", ""),
+        "journalSourceWebsite": record.get("journalSourceWebsite", ""),
+        "googleScholarLink": record.get("googleScholarLink", ""),
         "country": record.get("country", ""),
         "state": record.get("state", ""),
         "city": record.get("city", ""),
@@ -45,6 +56,15 @@ def build_profile_email_document(
         "sendStatus": SendStatus.PENDING.value,
         "threadId": None,
         "messageId": None,
+        "draftSubject": None,
+        "draftMessageId": None,
+        "draftSentDate": None,
+        "reminderSubject": None,
+        "reminderMessageId": None,
+        "reminderSentDate": None,
+        "reminder2Subject": None,
+        "reminder2MessageId": None,
+        "reminder2SentDate": None,
         "sentDate": None,
         "errorMessage": None,
         "notes": "",

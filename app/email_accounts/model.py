@@ -5,7 +5,9 @@ from typing import Any
 
 class AccountType(str, Enum):
     GMAIL_SMTP = "gmail_smtp"      # Gmail with App Password via SMTP
-    SMTP = "smtp"                  # Generic SMTP (Office365, Zoho, etc.)
+    SMTP = "smtp"
+    IEEE = "ieee_smtp"
+    rediff = "rediffmail_smtp"              # Generic SMTP (Office365, Zoho, etc.)
 
 
 def build_email_account_document(
