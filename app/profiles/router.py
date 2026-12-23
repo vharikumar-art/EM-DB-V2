@@ -38,11 +38,15 @@ async def create_profile(
 @router.get("", response_model=ApiResponse)
 async def list_profiles(
     employeeId: str | None = Query(default=None),
+    branch: str | None = Query(default=None),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """List profiles. Admins can specify employeeId."""
     employee_id, is_admin = await resolve_employee_context(current_user, employeeId)
-    profiles = await service.list_profiles(employee_id if employee_id else None)
+    profiles = await service.list_profiles(
+        employee_id if employee_id else None,
+        branch_filter=branch,
+    )
     return ApiResponse(message="Profiles fetched", data=profiles)
 
 

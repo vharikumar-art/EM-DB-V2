@@ -17,10 +17,16 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         request_id = str(uuid.uuid4())
         start = time.perf_counter()
+        timeout_seconds = settings.REQUEST_TIMEOUT_SECONDS
+        if (
+            request.method == "GET"
+            and request.url.path.rstrip("/").endswith("/email-master/download")
+        ):
+            timeout_seconds = settings.EMAIL_MASTER_DOWNLOAD_TIMEOUT_SECONDS
         try:
             response = await asyncio.wait_for(
                 call_next(request),
-                timeout=settings.REQUEST_TIMEOUT_SECONDS,
+                timeout=timeout_seconds,
             )
         except asyncio.TimeoutError:
             response = JSONResponse(

@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import logging
@@ -12,6 +13,7 @@ from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+from app.core.config import settings
 from app.core.dependencies import CurrentUser, get_current_user, require_admin, require_full_admin, require_super_admin, require_write_access
 from app.core.exceptions import BadRequestException
 from app.email_master.date_filters import (
@@ -204,7 +206,7 @@ async def download_emails(
             background=BackgroundTask(os.unlink, temp_path),
         )
 
-    async def generate_csv():
+    async def _generate_csv():
         cursor = master.find(
             query,
             projection
@@ -250,6 +252,18 @@ async def download_emails(
             csv_write_seconds,
         )
 
+    async def generate_csv():
+        try:
+            async with asyncio.timeout(settings.EMAIL_MASTER_DOWNLOAD_TIMEOUT_SECONDS):
+                async for chunk in _generate_csv():
+                    yield chunk
+        except TimeoutError:
+            logger.error(
+                "email_master_csv_export timed out after %d seconds",
+                settings.EMAIL_MASTER_DOWNLOAD_TIMEOUT_SECONDS,
+            )
+            raise
+
     return StreamingResponse(
         generate_csv(),
         media_type="text/csv",
@@ -259,10 +273,11 @@ async def download_emails(
 
 @router.get("/stats/uploaders", response_model=ApiResponse)
 async def get_uploader_stats(
+    branch: str | None = Query(default=None),
     current_user: CurrentUser = Depends(require_super_admin),
 ):
-    """SUPER ADMIN ONLY: Get upload contribution statistics."""
-    stats = await service.get_uploader_stats()
+    """SUPER ADMIN ONLY: Get upload contribution statistics, optionally by branch."""
+    stats = await service.get_uploader_stats(branch=branch)
     return ApiResponse(message="Uploader statistics", data=stats)
 
 
@@ -278,12 +293,23 @@ async def count_filtered_emails(
 
 @router.get("/stats/replies", response_model=ApiResponse)
 async def get_reply_stats(
+    branch: str | None = Query(default=None),
+    updatedTime: str | None = Query(default=None),
+    updatedStartDate: date | None = Query(default=None),
+    updatedEndDate: date | None = Query(default=None),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Get aggregated statistics for email replies."""
+    if branch and branch.strip() and current_user.role != "super_admin":
+        from app.core.exceptions import ForbiddenException
+        raise ForbiddenException("Branch filtering is only available to super admins")
     stats = await service.get_reply_stats(
         user_id=current_user.user_id,
         role=current_user.role,
+        branch=branch,
+        updated_time=updatedTime,
+        updated_start_date=updatedStartDate,
+        updated_end_date=updatedEndDate,
     )
     return ApiResponse(message="Reply statistics fetched", data=stats)
 
@@ -421,9 +447,9 @@ async def clear_all_emails(
 
 @router.post("/admin/rebuild-dropdowns", response_model=ApiResponse)
 async def rebuild_dropdowns(
-    current_user: CurrentUser = Depends(require_super_admin),
+    current_user: CurrentUser = Depends(require_full_admin),
 ):
-    """SUPER ADMIN ONLY: Rebuild filter_dropdowns from scratch based on current
+    """FULL ADMIN + SUPER ADMIN: Rebuild filter_dropdowns from scratch based on current
     email_master data. Use after bulk deletions to remove stale country/domain/state options."""
     result = await service.rebuild_dropdown_filters()
     return ApiResponse(
@@ -484,6 +510,7 @@ async def list_emails(
     - ?dateFilter=true&dateRange=last_3_months
     - ?dateFilter=true&dateRange=custom&startDate=2026-01-01&endDate=2026-03-31
     """
+
     # Parse custom date strings if provided
     parsed_start: date | None = None
     parsed_end: date | None = None

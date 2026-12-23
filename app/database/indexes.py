@@ -120,6 +120,11 @@ async def create_indexes() -> None:
         [("profileId", 1), ("mailType", 1), ("sendStatus", 1), ("createdAt", 1)]
     )
 
+    # ── daily send stats ──────────────────────────────────────────────────────
+    await db["daily_send_stats"].create_index(
+        [("employeeId", 1), ("date", 1)]
+    )
+
     # ── campaigns ────────────────────────────────────────────────────────────
     await db["campaigns"].create_index("profileId")
     await db["campaigns"].create_index("employeeId")

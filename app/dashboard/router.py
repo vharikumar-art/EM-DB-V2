@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, Query
 
 from app.core.dependencies import CurrentUser, get_current_user, require_admin
+from app.core.exceptions import ForbiddenException
 from . import service
 from app.dashboard.roles import is_admin_dashboard_role, is_super_admin_role
 from app.dashboard.schema import DashboardQuery, DateRangePreset
@@ -57,6 +58,7 @@ async def employee_dashboard(
 @router.get("/admin", response_model=ApiResponse, dependencies=[Depends(require_admin)])
 async def admin_dashboard(
     query: DashboardQuery = Depends(_dashboard_query),
+    branch: str | None = Query(default=None),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     # Get current admin user details
@@ -75,9 +77,12 @@ async def admin_dashboard(
 
     # Route based on role
     if is_super_admin_role(current_user.role):
-        # Global admin dashboard for super_admin
-        data = await service.get_admin_dashboard(query)
+        # Super admins can view either global totals or one current branch.
+        data = await service.get_admin_dashboard(query, branch=branch)
     elif is_admin_dashboard_role(current_user.role):
+        if branch and branch.strip():
+            from app.core.exceptions import ForbiddenException
+            raise ForbiddenException("Branch filtering is only available to super admins")
         # Scoped admin dashboard for admin (own uploads + assigned employees)
         data = await service.get_admin_scoped_dashboard(current_user.user_id, query)
     else:
@@ -100,16 +105,20 @@ async def get_dropdown_options(current_user: CurrentUser = Depends(get_current_u
 async def upload_history(
     query: DashboardQuery = Depends(_dashboard_query),
     employeeId: str | None = Query(default=None),
+    branch: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=500),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Get paginated upload history for all (or a specific) active employee."""
+    if branch and branch.strip() and not is_super_admin_role(current_user.role):
+        raise ForbiddenException("Branch filtering is only available to super admins")
     data = await service.get_upload_history(
         query,
         employee_id=employeeId,
         page=page,
         page_size=page_size,
         current_user=current_user,
+        branch=branch,
     )
     return ApiResponse(message="Upload history fetched", data=data)

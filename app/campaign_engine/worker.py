@@ -202,6 +202,7 @@ async def _run(
         smtp_host=creds_data["smtpHost"],
         smtp_port=creds_data["smtpPort"],
         use_tls=creds_data["useTls"],
+        prefer_plain_auth=creds_data.get("preferPlainAuth", False),
     )
     account_id: str = creds_data["_id"]
 

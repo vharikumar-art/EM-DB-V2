@@ -251,6 +251,10 @@ curl http://localhost:8000/email-accounts \
 # Admin viewing specific employee:
 curl "http://localhost:8000/email-accounts?employeeId=<employee_id>" \
   -H "Authorization: Bearer <admin_token>"
+
+# Super admin viewing accounts for one branch:
+curl "http://localhost:8000/email-accounts?branch=North" \
+  -H "Authorization: Bearer <super_admin_token>"
 ```
 
 ---
@@ -445,11 +449,50 @@ curl -X POST http://localhost:8000/email-master/admin/update-filter-value \
 
 ### GET /email-master/stats/uploaders — Upload Statistics (Admin)
 
+Optional super-admin branch filter:
+
+```bash
+curl "http://localhost:8000/email-master/stats/uploaders?branch=North" \
+  -H "Authorization: Bearer <super_admin_token>"
+```
+
+Uploader and date filters can be combined:
+
+```bash
+curl "http://localhost:8000/email-master/stats/uploaders?branch=North&uploadedBy=user-1&dateFilter=true&dateRange=last_30_days" \
+  -H "Authorization: Bearer <super_admin_token>"
+```
+
 **cURL:**
 ```bash
 curl http://localhost:8000/email-master/stats/uploaders \
   -H "Authorization: Bearer <admin_token>"
 ```
+
+---
+
+### GET /email-master/stats/replies — Reply Statistics
+
+Optional super-admin branch filter:
+
+```bash
+curl "http://localhost:8000/email-master/stats/replies?branch=North" \
+  -H "Authorization: Bearer <super_admin_token>"
+```
+
+Optional date filters use the reply `updatedAt` field:
+
+```text
+updatedTime=all_time
+updatedTime=last_7_days
+updatedTime=last_15_days
+updatedTime=last_30_days
+updatedTime=custom&updatedStartDate=2026-01-01&updatedEndDate=2026-01-31
+```
+
+The `data.summary` object includes `totalReplies`, `convertedCount`, `otherCount`,
+`interestedCount`, and `notInterestedCount`. The `data.breakdown` array contains
+the same counts per reply handler.
 
 ---
 
@@ -561,7 +604,13 @@ curl http://localhost:8000/profiles \
 # Admin sees employee's profiles
 curl "http://localhost:8000/profiles?employeeId=<employee_id>" \
   -H "Authorization: Bearer <admin_token>"
+
+# Filter profiles by owner branch
+curl "http://localhost:8000/profiles?branch=Vellore" \
+  -H "Authorization: Bearer <admin_token>"
 ```
+
+`branch` is an optional owner-branch filter and is applied within the authenticated user's employee scope.
 
 ---
 
@@ -712,11 +761,13 @@ use the defaults and do not prevent connection to an existing database.
 
 **cURL:**
 ```bash
-curl "http://localhost:8000/profile-emails/64f1a2b3c4d5e6f7a8b9c0d1?sendStatus=pending&page=1&pageSize=20" \
+curl "http://localhost:8000/profile-emails/64f1a2b3c4d5e6f7a8b9c0d1?sendStatus=pending&branch=Vellore&page=1&pageSize=20" \
   -H "Authorization: Bearer <token>"
 ```
 
-**Query Parameters:** `mailType` (draft/reminder), `sendStatus` (pending/sent/failed/skipped), `search`, `country`, `domain`, `page`, `pageSize`
+**Query Parameters:** `mailType` (draft/reminder), `sendStatus` (pending/sent/failed/skipped), `search`, `country`, `domain`, `branch` (profile owner's branch), `page`, `pageSize`
+
+The `branch` filter is applied within the authenticated user's employee scope.
 
 ---
 
@@ -992,7 +1043,7 @@ curl "http://localhost:8000/campaigns?status=running&page=1&pageSize=20" \
   -H "Authorization: Bearer <token>"
 ```
 
-**Query Parameters:** `status` (`all` or one of `pending`, `running`, `paused`, `completed`, `failed`, `waiting_for_mails`, `scheduled`, `rescheduled`, `processing`), `profileId`, `employeeId` (admin only), `page`, `pageSize`. Filtering by `scheduled` includes both initially scheduled campaigns and recurring campaigns rescheduled for their next occurrence. The frontend's `status=1` value is also treated as `all`.
+**Query Parameters:** `status` (`all` or one of `pending`, `running`, `paused`, `completed`, `failed`, `waiting_for_mails`, `scheduled`, `rescheduled`, `processing`), `profileId`, `branch` (campaign owner's branch), `employeeId` (admin only), `page`, `pageSize`. Filtering by `scheduled` includes both initially scheduled campaigns and recurring campaigns rescheduled for their next occurrence. The frontend's `status=1` value is also treated as `all`.
 
 ---
 
@@ -1125,6 +1176,15 @@ curl "http://localhost:8000/dashboard/admin?preset=last_7_days" \
   -H "Authorization: Bearer <admin_token>"
 ```
 
+Super admins may pass `branch=<branch_name>` to view dashboard metrics for
+employees currently assigned to that branch. Without `branch`, the global
+dashboard is returned.
+
+```bash
+curl "http://localhost:8000/dashboard/admin?preset=last_7_days&branch=Vellore" \
+  -H "Authorization: Bearer <super_admin_token>"
+```
+
 ---
 
 ### GET /dashboard/dropdown-options — Admin Dropdown Options (Admin Only)
@@ -1139,21 +1199,22 @@ curl http://localhost:8000/dashboard/dropdown-options \
 
 ### GET /achievements/leaderboard — Monthly Achievement Leaderboard
 
-Admins and super admins receive the live leaderboard for the current office
-month (26th through 25th). Optional inclusive `startDate` and `endDate` values
-can instead filter the live leaderboard to a custom period. The current and
-previous monthly top-three lists remain on their respective monthly periods.
-Employees receive the current-period top three and unfiltered combined live
-leaderboard for their own branch. Period display dates use the campaign
-12-hour format without a timezone suffix. Closed-period awards are archived
-automatically and include each participant's number of top-three achievements
-for that metric and scope.
-Participants include employee, admin, and super-admin accounts; uploads and
-conversions are attributed to the account that performed each action.
+Admins and super admins receive a separate leaderboard for one selected metric
+over the current office month (26th through 25th). Optional inclusive
+`startDate` and `endDate` values can instead filter the live leaderboard to a
+custom period. The current and previous monthly top-three lists remain on their
+respective monthly periods. Employees receive the selected metric for their own
+branch and may choose a metric, but cannot apply other filters. Period display
+dates use the campaign 12-hour format without a timezone suffix. Closed-period
+awards are archived separately for each metric and scope.
+Participants include employee, admin, and super-admin accounts. Uploads and
+replies are attributed to the account that performed each action. Conversion
+and replied counts count each distinct client email once per person and period;
+the replied metric includes only records whose reply status is `replied`.
 
 **Global leaderboard (super admin):**
 ```bash
-curl "http://localhost:8000/achievements/leaderboard?metric=both&scope=global" \
+curl "http://localhost:8000/achievements/leaderboard?metric=mail&scope=global" \
   -H "Authorization: Bearer <super_admin_token>"
 ```
 
@@ -1166,22 +1227,25 @@ curl "http://localhost:8000/achievements/leaderboard?metric=convert&scope=branch
 **Query parameters:**
 | Param | Description |
 |---|---|
-| `metric` | `mail` (100 uploads = 1 point), `convert` (1 converted reply = 5 points), or `both` (sum of the weighted points). Defaults to `mail` for admins and super admins; employees always receive `both`. |
+| `metric` | `mail` (uploaded email count), `convert` (distinct converted-client count), or `replied` (distinct replied-client count). Defaults to `mail`. |
 | `scope` | `branch` or `global`. Super admins may select either; admins are restricted to their own branch. Employees always receive their own branch. |
 | `branch` | Branch name; required for a super-admin branch leaderboard. |
 | `startDate` | Optional inclusive start date for the live leaderboard (`YYYY-MM-DD`). Must be supplied with `endDate`. |
 | `endDate` | Optional inclusive end date for the live leaderboard (`YYYY-MM-DD`). Must be on or after `startDate`. |
 
-Employees cannot pass leaderboard filters and receive `scope`, `branch`,
+Employees cannot pass scope, branch, or date filters and receive `scope`, `branch`,
 `metric`, `livePeriod`, `liveLeaderboard`, `currentPeriod`, and `currentTop3`.
 They do not receive previous-period winners. Admin and super-admin responses
 also include `data.currentPeriod`, `data.currentTop3` for the current month's
 top three, and `data.previousTop3` for the archived winners from the last
-completed period. Rankings include upload, conversion, combined score, rank,
-and `timesAchieved`. Participants are ordered by score, then name, for
-deterministic ties. Scores may include two decimal places (for example, 70
-uploads = 0.7 points). The legacy `employeeId` and `employeeName` response
-fields also identify admin and super-admin participants.
+completed period. Rankings include `count`, the corresponding `mailCount`,
+`convertCount`, and `repliedCount`, rank, and `timesAchieved`. There is no
+points or score field; the selected `count` is always the raw metric count.
+Conversion and replied rankings count distinct client emails by each user.
+Participants
+are ordered by count, then name, for deterministic ties. The legacy `employeeId`
+and `employeeName` response fields also identify admin and super-admin
+participants. `both` is no longer supported.
 
 ---
 

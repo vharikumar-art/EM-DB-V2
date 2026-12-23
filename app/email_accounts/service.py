@@ -7,6 +7,7 @@ from app.database.mongodb import get_collection
 from app.email_accounts.model import AccountType, build_email_account_document
 from app.email_accounts.schema import EmailAccountCreate, EmailAccountUpdate
 from app.utils.response import serialize_doc, serialize_list, to_object_id
+from app.utils.smtp_auth import authenticate_smtp
 from app.users.unknown import UNKNOWN_EMPLOYEE_ID, resolve_unknown_employee_ids
 
 COLLECTION = "email_accounts"
@@ -37,10 +38,34 @@ async def create_account(employee_id: str, payload: EmailAccountCreate) -> dict:
     return _safe_serialize(created)
 
 
-async def list_accounts(employee_id: str | list[str] | None, is_admin: bool) -> list[dict]:
+async def list_accounts(
+    employee_id: str | list[str] | None,
+    is_admin: bool,
+    branch: str | None = None,
+) -> list[dict]:
     col = get_collection(COLLECTION)
     query: dict = {}
-    if not is_admin or employee_id is not None:
+
+    if branch and branch.strip():
+        from app.employees.service import get_employee_ids_for_branch
+        branch_employee_ids = await get_employee_ids_for_branch(branch)
+        if not branch_employee_ids:
+            return []
+
+        if isinstance(employee_id, list):
+            allowed_ids = branch_employee_ids.intersection(employee_id)
+        elif employee_id:
+            allowed_ids = branch_employee_ids.intersection({employee_id})
+        else:
+            allowed_ids = branch_employee_ids
+
+        if not allowed_ids:
+            return []
+        query["employeeId"] = {"$in": sorted(allowed_ids)}
+
+    if branch and branch.strip():
+        pass
+    elif not is_admin or employee_id is not None:
         if isinstance(employee_id, list):
             query["employeeId"] = {"$in": employee_id}
         elif employee_id == UNKNOWN_EMPLOYEE_ID:
@@ -128,6 +153,7 @@ async def test_connection(account_id: str, employee_id: str, is_admin: bool) -> 
             email=doc["email"],
             password=plain_password,
             use_tls=doc["useTls"],
+            prefer_plain_auth=doc.get("accountType") == AccountType.rediff.value,
         )
         await col.update_one(
             {"_id": doc["_id"]},
@@ -143,17 +169,33 @@ async def test_connection(account_id: str, employee_id: str, is_admin: bool) -> 
         return {"success": False, "message": str(exc)[:300]}
 
 
-def _smtp_login_check(host: str, port: int, email: str, password: str, use_tls: bool) -> None:
-    if use_tls and port != 465:
-        server = smtplib.SMTP(host, port, timeout=10)
-        server.ehlo()
-        server.starttls()
-    else:
-        server = smtplib.SMTP_SSL(host, port, timeout=10)
+def _smtp_login_check(
+    host: str,
+    port: int,
+    email: str,
+    password: str,
+    use_tls: bool,
+    prefer_plain_auth: bool = False,
+) -> None:
+    server = None
     try:
-        server.login(email, password)
+        if use_tls and port != 465:
+            server = smtplib.SMTP(host, port, timeout=10)
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+        else:
+            server = smtplib.SMTP_SSL(host, port, timeout=10)
+
+        authenticate_smtp(
+            server,
+            email,
+            password,
+            prefer_plain=prefer_plain_auth,
+        )
     finally:
-        server.quit()
+        if server is not None:
+            server.close()
 
 
 async def test_credentials_directly(payload: EmailAccountCreate) -> dict:
@@ -169,6 +211,7 @@ async def test_credentials_directly(payload: EmailAccountCreate) -> dict:
             email=payload.email,
             password=payload.appPassword,
             use_tls=payload.useTls,
+            prefer_plain_auth=payload.accountType == AccountType.rediff,
         )
         return {"success": True, "message": "SMTP connection successful!"}
     except Exception as exc:
@@ -202,6 +245,7 @@ async def get_credentials_for_send(gmail_account: str) -> dict:
         "smtpHost": doc["smtpHost"],
         "smtpPort": doc["smtpPort"],
         "useTls": doc["useTls"],
+        "preferPlainAuth": doc.get("accountType") == AccountType.rediff.value,
         "_id": str(doc["_id"]),
     }
 

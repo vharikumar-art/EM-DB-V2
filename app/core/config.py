@@ -28,7 +28,8 @@ class Settings(BaseSettings):
     MONGO_DB_NAME: str = "email_marketing_db"
     MONGO_QUERY_MAX_TIME_MS: int = Field(default=10000, gt=0)
     MONGO_MAX_POOL_SIZE: int = Field(default=20, gt=0)
-    REQUEST_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
+    REQUEST_TIMEOUT_SECONDS: int = Field(default=55, gt=0)
+    EMAIL_MASTER_DOWNLOAD_TIMEOUT_SECONDS: int = Field(default=240, gt=0)
 
     JWT_SECRET_KEY: str = "insecure-dev-secret-change-me"
     JWT_ALGORITHM: str = "HS256"

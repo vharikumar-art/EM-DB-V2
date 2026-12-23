@@ -6,13 +6,12 @@ from pymongo.errors import DuplicateKeyError
 
 from app.campaigns.time_format import format_campaign_time_12_hour
 from app.core.config import settings
+from app.core.exceptions import BadRequestException
 from app.dashboard.service import _get_current_month_range, _get_last_month_range
 from app.database.mongodb import get_collection
 from app.users.unknown import UNKNOWN_MARKER, UNKNOWN_USER_ID
 
-METRICS = ("mail", "convert", "both")
-MAILS_PER_POINT = 100
-CONVERSION_POINTS = 5
+METRICS = ("mail", "convert", "replied")
 
 
 def _period_bounds(now: datetime, previous: bool) -> tuple[datetime, datetime]:
@@ -47,22 +46,20 @@ def _leaderboard_rows(
     users: dict[str, dict[str, Any]],
     mail_counts: dict[str, int],
     convert_counts: dict[str, int],
+    replied_counts: dict[str, int],
     metric: str,
 ) -> list[dict]:
     rows = []
     for user_id, user in users.items():
         mail_count = mail_counts.get(user_id, 0)
         convert_count = convert_counts.get(user_id, 0)
-        mail_score = round(mail_count / MAILS_PER_POINT, 2)
-        convert_score = convert_count * CONVERSION_POINTS
-        score = (
-            mail_score
-            if metric == "mail"
-            else convert_score
-            if metric == "convert"
-            else round(mail_score + convert_score, 2)
-        )
-        if score <= 0:
+        replied_count = replied_counts.get(user_id, 0)
+        count = {
+            "mail": mail_count,
+            "convert": convert_count,
+            "replied": replied_count,
+        }[metric]
+        if count <= 0:
             continue
         rows.append(
             {
@@ -73,12 +70,13 @@ def _leaderboard_rows(
                 "branch": user.get("branch"),
                 "mailCount": mail_count,
                 "convertCount": convert_count,
-                "score": score,
+                "repliedCount": replied_count,
+                "count": count,
             }
         )
     rows.sort(
         key=lambda row: (
-            -row["score"],
+            -row["count"],
             row["employeeName"].casefold(),
             row["employeeId"],
         )
@@ -169,9 +167,9 @@ async def _get_period_counts(
     start: datetime,
     end_exclusive: datetime,
     user_ids: list[str],
-) -> tuple[dict[str, int], dict[str, int]]:
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
     if not user_ids:
-        return {}, {}
+        return {}, {}, {}
 
     stored_ids = _database_user_ids(user_ids)
     upload_counts = await _aggregate_counts(
@@ -188,22 +186,52 @@ async def _get_period_counts(
         },
         "uploadedBy",
     )
-    convert_counts = await _aggregate_counts(
-        "email_master",
-        {
-            "replyReason": "converted",
-            "replyMarkedBy": {"$in": stored_ids},
-            "replyMarkedAt": {"$gte": start, "$lt": end_exclusive},
-        },
-        "replyMarkedBy",
-    )
-    return upload_counts, convert_counts
+    reply_rows = await get_collection("email_master").aggregate(
+        [
+            {
+                "$match": {
+                    "replyReason": {"$in": ["converted", "replied"]},
+                    "replyMarkedBy": {"$in": stored_ids},
+                    "replyMarkedAt": {"$gte": start, "$lt": end_exclusive},
+                }
+            },
+            {
+                "$group": {
+                    "_id": {
+                        "userId": "$replyMarkedBy",
+                        "email": "$email",
+                        "reason": "$replyReason",
+                    }
+                }
+            },
+            {
+                "$group": {
+                    "_id": {
+                        "userId": "$_id.userId",
+                        "reason": "$_id.reason",
+                    },
+                    "count": {"$sum": 1},
+                }
+            },
+        ],
+        maxTimeMS=settings.MONGO_QUERY_MAX_TIME_MS,
+    ).to_list(length=None)
+    convert_counts: dict[str, int] = {}
+    replied_counts: dict[str, int] = {}
+    for row in reply_rows:
+        user_id = str(row["_id"]["userId"])
+        if row["_id"]["reason"] == "converted":
+            convert_counts[user_id] = int(row["count"])
+        elif row["_id"]["reason"] == "replied":
+            replied_counts[user_id] = int(row["count"])
+    return upload_counts, convert_counts, replied_counts
 
 
 def _build_period_boards(
     users: dict[str, dict[str, Any]],
     mail_counts: dict[str, int],
     convert_counts: dict[str, int],
+    replied_counts: dict[str, int],
 ) -> list[dict]:
     scopes: list[tuple[str, str | None, dict[str, dict[str, Any]]]] = [
         ("global", None, users)
@@ -226,7 +254,7 @@ def _build_period_boards(
     for scope, branch, scoped_users in scopes:
         for metric in METRICS:
             rows = _leaderboard_rows(
-                scoped_users, mail_counts, convert_counts, metric
+                scoped_users, mail_counts, convert_counts, replied_counts, metric
             )
             boards.append(
                 {
@@ -257,10 +285,12 @@ async def archive_previous_achievement_period(
         return {"periodKey": period_key, "alreadyArchived": True}
 
     users = _exclude_unknown_users(await _load_leaderboard_users())
-    mail_counts, convert_counts = await _get_period_counts(
+    mail_counts, convert_counts, replied_counts = await _get_period_counts(
         start, end_exclusive, list(users)
     )
-    boards = _build_period_boards(users, mail_counts, convert_counts)
+    boards = _build_period_boards(
+        users, mail_counts, convert_counts, replied_counts
+    )
     awards = get_collection("achievement_awards")
 
     for board in boards:
@@ -290,9 +320,9 @@ async def archive_previous_achievement_period(
                 "employeeName": entry["employeeName"],
                 "role": entry.get("role"),
                 "rank": entry["rank"],
-                "score": entry["score"],
                 "mailCount": entry["mailCount"],
                 "convertCount": entry["convertCount"],
+                "repliedCount": entry["repliedCount"],
                 "timesAchieved": (
                     existing_award.get("timesAchieved")
                     if existing_award
@@ -381,6 +411,11 @@ async def get_leaderboard(
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> dict:
+    if metric not in METRICS:
+        raise BadRequestException(
+            f"metric must be one of {', '.join(METRICS)}"
+        )
+
     now = now or datetime.now(timezone.utc)
     current_start, current_end_exclusive = _period_bounds(now, previous=False)
     previous_start, previous_end_exclusive = _period_bounds(now, previous=True)
@@ -409,11 +444,19 @@ async def get_leaderboard(
             if user_id in permitted_user_ids
         }
 
-    monthly_mail_counts, monthly_convert_counts = await _get_period_counts(
+    (
+        monthly_mail_counts,
+        monthly_convert_counts,
+        monthly_replied_counts,
+    ) = await _get_period_counts(
         current_start, current_end_exclusive, list(users)
     )
     current_rows = _leaderboard_rows(
-        users, monthly_mail_counts, monthly_convert_counts, metric
+        users,
+        monthly_mail_counts,
+        monthly_convert_counts,
+        monthly_replied_counts,
+        metric,
     )
     if start_date and end_date:
         live_start = datetime.combine(start_date, time.min, tzinfo=timezone.utc)
@@ -422,11 +465,19 @@ async def get_leaderboard(
             time.min,
             tzinfo=timezone.utc,
         )
-        live_mail_counts, live_convert_counts = await _get_period_counts(
+        (
+            live_mail_counts,
+            live_convert_counts,
+            live_replied_counts,
+        ) = await _get_period_counts(
             live_start, live_end_exclusive, list(users)
         )
         live_rows = _leaderboard_rows(
-            users, live_mail_counts, live_convert_counts, metric
+            users,
+            live_mail_counts,
+            live_convert_counts,
+            live_replied_counts,
+            metric,
         )
         live_period = _period_response(live_start, live_end_exclusive, now)
         current_rows = await _add_award_counts(
@@ -479,15 +530,22 @@ async def get_leaderboard(
             for row in previous_rows
             if str(row.get("branch") or "").strip().casefold() == branch_key
         ]
+    metric_count_field = {
+        "mail": "mailCount",
+        "convert": "convertCount",
+        "replied": "repliedCount",
+    }[metric]
     previous_rows = [
         {
             **row,
+            "count": int(row.get(metric_count_field) or 0),
             "rank": rank,
             "profilePictureUrl": users.get(row["employeeId"], {}).get(
                 "profilePictureUrl"
             ),
         }
         for rank, row in enumerate(previous_rows, start=1)
+        if metric != "replied" or "repliedCount" in row
     ]
     previous_rows = await _add_award_counts(
         previous_rows,

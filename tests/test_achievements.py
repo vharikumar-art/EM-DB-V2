@@ -33,6 +33,50 @@ class AggregateCursor:
         return self.documents[:length] if length is not None else self.documents
 
 
+@pytest.mark.anyio
+async def test_period_counts_separate_unique_conversion_and_replied_clients():
+    user_id = str(ObjectId())
+
+    class FakeEmailMaster:
+        pipelines = []
+
+        def aggregate(self, pipeline, **kwargs):
+            assert kwargs["maxTimeMS"] == service.settings.MONGO_QUERY_MAX_TIME_MS
+            self.pipelines.append(pipeline)
+            if "uploadedBy" in pipeline[0]["$match"]:
+                return AggregateCursor([{"_id": user_id, "count": 12}])
+            return AggregateCursor(
+                [
+                    {
+                        "_id": {"userId": user_id, "reason": "converted"},
+                        "count": 2,
+                    },
+                    {
+                        "_id": {"userId": user_id, "reason": "replied"},
+                        "count": 3,
+                    },
+                ]
+            )
+
+    collection = FakeEmailMaster()
+    start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 11, 30, tzinfo=timezone.utc)
+
+    with patch.object(service, "get_collection", return_value=collection):
+        counts = await service._get_period_counts(start, end, [user_id])
+
+    assert counts == ({user_id: 12}, {user_id: 2}, {user_id: 3})
+    reply_pipeline = collection.pipelines[1]
+    assert reply_pipeline[0]["$match"]["replyReason"] == {
+        "$in": ["converted", "replied"]
+    }
+    assert reply_pipeline[1]["$group"]["_id"] == {
+        "userId": "$replyMarkedBy",
+        "email": "$email",
+        "reason": "$replyReason",
+    }
+
+
 def test_office_periods_match_dashboard_26th_to_25th_boundaries():
     now = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)
 
@@ -45,58 +89,50 @@ def test_office_periods_match_dashboard_26th_to_25th_boundaries():
     assert previous_end == datetime(2026, 10, 26, tzinfo=timezone.utc)
 
 
-def test_combined_leaderboard_weights_uploads_and_conversions():
+def test_leaderboards_rank_separate_raw_counts_without_score():
     users = {
         "u1": {"name": "Alex", "branch": "North"},
         "u2": {"name": "Bea", "branch": "North"},
         "u3": {"name": "Casey", "branch": "South"},
     }
 
-    rows = service._leaderboard_rows(
+    mail_rows = service._leaderboard_rows(
         users,
         {"u1": 5, "u2": 4, "u3": 3},
         {"u1": 2, "u2": 3, "u3": 4},
-        "both",
-    )
-
-    assert [(row["employeeId"], row["score"], row["rank"]) for row in rows] == [
-        ("u3", 20.03, 1),
-        ("u2", 15.04, 2),
-        ("u1", 10.05, 3),
-    ]
-
-
-def test_leaderboard_points_weight_mail_and_conversions():
-    users = {
-        "u70": {"name": "Seventy"},
-        "u100": {"name": "Hundred"},
-        "uconvert": {"name": "Converter"},
-    }
-    mail_counts = {"u70": 70, "u100": 100}
-    convert_counts = {"u100": 1, "uconvert": 1}
-
-    mail_rows = service._leaderboard_rows(
-        users, mail_counts, convert_counts, "mail"
+        {"u1": 1, "u2": 3, "u3": 2},
+        "mail",
     )
     convert_rows = service._leaderboard_rows(
-        users, mail_counts, convert_counts, "convert"
+        users,
+        {"u1": 5, "u2": 4, "u3": 3},
+        {"u1": 2, "u2": 3, "u3": 4},
+        {"u1": 1, "u2": 3, "u3": 2},
+        "convert",
     )
-    combined_rows = service._leaderboard_rows(
-        users, mail_counts, convert_counts, "both"
+    replied_rows = service._leaderboard_rows(
+        users,
+        {"u1": 5, "u2": 4, "u3": 3},
+        {"u1": 2, "u2": 3, "u3": 4},
+        {"u1": 1, "u2": 3, "u3": 2},
+        "replied",
     )
 
-    assert [(row["employeeId"], row["score"]) for row in mail_rows] == [
-        ("u100", 1),
-        ("u70", 0.7),
+    assert [(row["employeeId"], row["count"]) for row in mail_rows] == [
+        ("u1", 5),
+        ("u2", 4),
+        ("u3", 3),
     ]
-    assert [(row["employeeId"], row["score"]) for row in convert_rows] == [
-        ("uconvert", 5),
-        ("u100", 5),
+    assert all("score" not in row for row in mail_rows)
+    assert [(row["employeeId"], row["count"]) for row in convert_rows] == [
+        ("u3", 4),
+        ("u2", 3),
+        ("u1", 2),
     ]
-    assert [(row["employeeId"], row["score"]) for row in combined_rows] == [
-        ("u100", 6),
-        ("uconvert", 5),
-        ("u70", 0.7),
+    assert [(row["employeeId"], row["count"]) for row in replied_rows] == [
+        ("u2", 3),
+        ("u3", 2),
+        ("u1", 1),
     ]
 
 
@@ -139,6 +175,7 @@ async def test_archives_top_three_and_tracks_times_achieved_idempotently():
     ]
     mail_counts = {"u1": 10, "u2": 9, "u3": 8, "u4": 1, "u5": 11, "u6": 12}
     convert_counts = {"u1": 0, "u2": 3, "u3": 3, "u4": 4}
+    replied_counts = {"u1": 2, "u2": 1, "u3": 4, "u4": 3}
     awards_by_key = {}
     stored_period = None
 
@@ -158,11 +195,28 @@ async def test_archives_top_three_and_tracks_times_achieved_idempotently():
 
         def aggregate(self, pipeline, **kwargs):
             assert kwargs["maxTimeMS"] == service.settings.MONGO_QUERY_MAX_TIME_MS
-            group_field = pipeline[1]["$group"]["_id"].removeprefix("$")
-            counts = mail_counts if group_field == "uploadedBy" else convert_counts
             self.aggregate_calls.append(pipeline)
+            match = pipeline[0]["$match"]
+            if "uploadedBy" in match:
+                counts = mail_counts
+                return AggregateCursor(
+                    [{"_id": user_id, "count": count} for user_id, count in counts.items()]
+                )
             return AggregateCursor(
-                [{"_id": user_id, "count": count} for user_id, count in counts.items()]
+                [
+                    {
+                        "_id": {"userId": user_id, "reason": "converted"},
+                        "count": count,
+                    }
+                    for user_id, count in convert_counts.items()
+                ]
+                + [
+                    {
+                        "_id": {"userId": user_id, "reason": "replied"},
+                        "count": count,
+                    }
+                    for user_id, count in replied_counts.items()
+                ]
             )
 
     email_master = FakeEmailMaster()
@@ -224,6 +278,9 @@ async def test_archives_top_three_and_tracks_times_achieved_idempotently():
     assert first == {"periodKey": "2026-09-26", "alreadyArchived": False}
     assert second == {"periodKey": "2026-09-26", "alreadyArchived": True}
     assert len(email_master.aggregate_calls) == 2
+    assert {
+        board["metric"] for board in stored_period["leaderboards"]
+    } == {"mail", "convert", "replied"}
     global_mail = next(
         board
         for board in stored_period["leaderboards"]
@@ -232,6 +289,8 @@ async def test_archives_top_three_and_tracks_times_achieved_idempotently():
     assert [row["employeeId"] for row in global_mail["top3"]] == ["u6", "u5", "u1"]
     assert global_mail["top3"][0]["role"] == "super_admin"
     assert global_mail["top3"][1]["role"] == "admin"
+    assert global_mail["top3"][0]["count"] == 12
+    assert "score" not in global_mail["top3"][0]
     assert all(row["timesAchieved"] == 1 for row in global_mail["top3"])
     south_mail = next(
         board
@@ -328,28 +387,28 @@ async def test_branch_leaderboard_returns_current_and_previous_top_three():
             "employeeId": UNKNOWN_USER_ID,
             "employeeName": "Unknown",
             "branch": "North",
-            "score": 99,
+            "mailCount": 99,
             "rank": 1,
         },
         {
             "employeeId": "u1",
             "employeeName": "Alex",
             "branch": "North",
-            "score": 8,
+            "mailCount": 8,
             "rank": 1,
         },
         {
             "employeeId": "u2",
             "employeeName": "Bea",
             "branch": "North",
-            "score": 5,
+            "mailCount": 5,
             "rank": 2,
         },
         {
             "employeeId": "u3",
             "employeeName": "Casey",
             "branch": "South",
-            "score": 4,
+            "mailCount": 4,
             "rank": 3,
         },
     ]
@@ -379,7 +438,7 @@ async def test_branch_leaderboard_returns_current_and_previous_top_three():
             service,
             "_get_period_counts",
             new_callable=AsyncMock,
-            return_value=({"u1": 4, "u2": 2, "u3": 99}, {}),
+            return_value=({"u1": 4, "u2": 2, "u3": 99}, {}, {}),
         ),
         patch.object(service, "_add_award_counts", side_effect=add_award_counts),
         patch.object(service, "get_collection", return_value=FakePeriods()),
@@ -414,8 +473,8 @@ async def test_custom_date_range_filters_live_board_but_keeps_monthly_top_three(
     async def get_period_counts(start, end_exclusive, _user_ids):
         period_calls.append((start, end_exclusive))
         if start == datetime(2026, 10, 26, tzinfo=timezone.utc):
-            return {user_id: 20}, {user_id: 4}
-        return {user_id: 2}, {user_id: 1}
+            return {user_id: 20}, {user_id: 4}, {user_id: 3}
+        return {user_id: 2}, {user_id: 1}, {user_id: 1}
 
     class FakePeriods:
         async def find_one(self, _query, _projection):
@@ -432,7 +491,7 @@ async def test_custom_date_range_filters_live_board_but_keeps_monthly_top_three(
         patch.object(service, "get_collection", return_value=FakePeriods()),
     ):
         result = await service.get_leaderboard(
-            metric="both",
+            metric="convert",
             scope="global",
             branch=None,
             now=now,
@@ -450,8 +509,10 @@ async def test_custom_date_range_filters_live_board_but_keeps_monthly_top_three(
             datetime(2026, 11, 11, tzinfo=timezone.utc),
         ),
     ]
-    assert result["liveLeaderboard"][0]["score"] == 5.02
-    assert result["currentTop3"][0]["score"] == 20.2
+    assert result["liveLeaderboard"][0]["count"] == 1
+    assert result["currentTop3"][0]["count"] == 4
+    assert "score" not in result["liveLeaderboard"][0]
+    assert "score" not in result["currentTop3"][0]
     assert result["livePeriod"]["startDate"] == "2026-11-01"
     assert result["livePeriod"]["endDate"] == "2026-11-10"
     assert result["currentPeriod"]["startDate"] == "2026-10-26"
@@ -482,9 +543,9 @@ async def test_employee_gets_fixed_branch_live_board_and_current_top_three(monke
     employee_data = {
         "scope": "branch",
         "branch": "North",
-        "metric": "both",
+        "metric": "replied",
         "livePeriod": {"startDate": "2026-10-26", "endDate": "2026-11-25"},
-        "liveLeaderboard": [{"employeeId": user_id, "score": 5}],
+        "liveLeaderboard": [{"employeeId": user_id, "count": 5, "repliedCount": 5}],
         "currentPeriod": {"startDate": "2026-10-26", "endDate": "2026-11-25"},
         "currentTop3": [{"employeeId": user_id, "rank": 1}],
         "previousPeriod": {},
@@ -502,7 +563,7 @@ async def test_employee_gets_fixed_branch_live_board_and_current_top_three(monke
     monkeypatch.setattr("app.achievements.router.service.get_leaderboard", get_leaderboard)
 
     response = await get_achievements_leaderboard(
-        metric=None,
+        metric="replied",
         scope=None,
         branch=None,
         startDate=None,
@@ -513,14 +574,14 @@ async def test_employee_gets_fixed_branch_live_board_and_current_top_three(monke
     assert response.data == {
         "scope": "branch",
         "branch": "North",
-        "metric": "both",
+        "metric": "replied",
         "livePeriod": employee_data["livePeriod"],
         "liveLeaderboard": employee_data["liveLeaderboard"],
         "currentPeriod": employee_data["currentPeriod"],
         "currentTop3": employee_data["currentTop3"],
     }
     get_leaderboard.assert_awaited_once_with(
-        metric="both",
+        metric="replied",
         scope="branch",
         branch="North",
         permitted_user_ids=None,
@@ -617,7 +678,7 @@ async def test_employee_leaderboard_uses_current_user_branch_when_employee_copy_
         return_value={
             "scope": "branch",
             "branch": "Chennai",
-            "metric": "both",
+            "metric": "mail",
             "livePeriod": {},
             "liveLeaderboard": [],
             "currentPeriod": {},
@@ -632,7 +693,7 @@ async def test_employee_leaderboard_uses_current_user_branch_when_employee_copy_
     )
 
     response = await get_achievements_leaderboard(
-        metric=None,
+        metric="replied",
         scope=None,
         branch=None,
         startDate=None,
@@ -642,7 +703,7 @@ async def test_employee_leaderboard_uses_current_user_branch_when_employee_copy_
 
     assert response.data["branch"] == "Chennai"
     get_leaderboard.assert_awaited_once_with(
-        metric="both",
+        metric="replied",
         scope="branch",
         branch="Chennai",
         permitted_user_ids=None,
@@ -655,7 +716,6 @@ async def test_employee_leaderboard_uses_current_user_branch_when_employee_copy_
 @pytest.mark.parametrize(
     "filters",
     [
-        {"metric": "mail"},
         {"scope": "global"},
         {"branch": "South"},
         {"startDate": date(2026, 11, 1)},
@@ -674,3 +734,16 @@ async def test_employee_cannot_apply_leaderboard_filters(filters):
 
     with pytest.raises(BadRequestException, match="cannot apply leaderboard filters"):
         await get_achievements_leaderboard(**params, current_user=user)
+
+
+@pytest.mark.anyio
+async def test_combined_metric_is_rejected():
+    with pytest.raises(BadRequestException, match="metric must be one of"):
+        await get_achievements_leaderboard(
+            metric="both",
+            scope=None,
+            branch=None,
+            startDate=None,
+            endDate=None,
+            current_user=CurrentUser(str(ObjectId()), "super_admin"),
+        )

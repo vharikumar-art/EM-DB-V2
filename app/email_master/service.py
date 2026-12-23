@@ -12,6 +12,7 @@ from app.database.mongodb import get_collection
 from app.email_master.model import build_email_master_document
 from app.email_master.date_filters import (
     REPLY_UPDATED_TIME_PRESETS,
+    REPLY_ALL_TIME_PRESET,
     build_upload_date_query,
 )
 from app.settings.email_domain_policy import (
@@ -808,10 +809,12 @@ def _reply_updated_range(
 
     if updated_time == "custom":
         return _reply_updated_range(None, updated_start_date, updated_end_date)
+    if updated_time in (REPLY_ALL_TIME_PRESET, "allTime", "all_time"):
+        return None
     if updated_time not in REPLY_UPDATED_TIME_PRESETS:
         raise BadRequestException(
             "updatedTime must be one of "
-            f"{', '.join((*REPLY_UPDATED_TIME_PRESETS, 'custom'))}"
+            f"{', '.join((REPLY_ALL_TIME_PRESET, *REPLY_UPDATED_TIME_PRESETS, 'custom'))}"
         )
 
     days = REPLY_UPDATED_TIME_PRESETS[updated_time]
@@ -849,6 +852,8 @@ async def get_reply_filter_options(
         "replied": "Replied",
         "converted": "Converted",
         "other": "Other",
+        "Interested": "Interested",
+        "Not Interested": "Not Interested",
     }
     return {
         "reasons": [
@@ -859,12 +864,14 @@ async def get_reply_filter_options(
             {"value": name, "label": name} for name in sorted(marker_names, key=str.casefold)
         ],
         "updatedTimePresets": [
-            {
-                "value": preset,
-                "label": f"Last {days} days",
-            }
-            for preset, days in REPLY_UPDATED_TIME_PRESETS.items()
-        ] + [
+            {"value": REPLY_ALL_TIME_PRESET, "label": "All Time"},
+            *[
+                {
+                    "value": preset,
+                    "label": f"Last {days} days",
+                }
+                for preset, days in REPLY_UPDATED_TIME_PRESETS.items()
+            ],
             {"value": "custom", "label": "Custom date range"},
         ],
     }
@@ -887,6 +894,7 @@ async def list_email_replies(
     )
     master = get_collection(COLLECTION)
     query: dict = {"hasReply": True}
+
     marker_scope: set[str] | None = None
     if user_id and role:
         marker_scope = await _get_reply_marker_scope(user_id, role)
@@ -933,8 +941,12 @@ async def list_email_replies(
     total = await master.count_documents(query)
     converted_query = {**query, "replyReason": "converted"}
     other_query = {**query, "replyReason": "other"}
+    interested_query = {**query, "replyReason": "Interested"}
+    not_interested_query = {**query, "replyReason": "Not Interested"}
     converted_count = await master.count_documents(converted_query)
     other_count = await master.count_documents(other_query)
+    interested_count = await master.count_documents(interested_query)
+    not_interested_count = await master.count_documents(not_interested_query)
     cursor = (
         master.find(query)
         .sort("replyMarkedAt", -1)
@@ -954,6 +966,8 @@ async def list_email_replies(
             "replyCount": total,
             "convertedCount": converted_count,
             "otherCount": other_count,
+            "interestedCount": interested_count,
+            "notInterestedCount": not_interested_count,
         }
     )
     return response
@@ -1535,12 +1549,23 @@ async def get_dropdown_options() -> dict:
     return result
 
 
-async def get_uploader_stats() -> dict:
+async def get_uploader_stats(
+    branch: str | None = None,
+) -> dict:
     """Get upload contribution statistics by user."""
     master = get_collection(COLLECTION)
 
     try:
+        pipeline_match: dict = {}
+        if branch and branch.strip():
+            from app.employees.service import get_user_ids_for_branch
+            branch_user_ids = await get_user_ids_for_branch(branch)
+            if not branch_user_ids:
+                return {"stats": []}
+            pipeline_match["uploadedBy"] = {"$in": sorted(branch_user_ids)}
+
         pipeline = [
+            *([{"$match": pipeline_match}] if pipeline_match else []),
             {
                 "$group": {
                     "_id": {"uploadedBy": "$uploadedBy", "uploadedByName": "$uploadedByName"},
@@ -1978,10 +2003,41 @@ async def _get_user_name_and_email(user_id: str) -> tuple[str, str | None]:
 async def get_reply_stats(
     user_id: str | None = None,
     role: str | None = None,
+    branch: str | None = None,
+    updated_time: str | None = None,
+    updated_start_date: date | None = None,
+    updated_end_date: date | None = None,
 ) -> dict:
     """Get aggregated statistics for email replies, broken down by handler."""
     master = get_collection(COLLECTION)
     query: dict = {"hasReply": True}
+
+    updated_range = _reply_updated_range(
+        updated_time,
+        updated_start_date,
+        updated_end_date,
+    )
+    if updated_range:
+        query["updatedAt"] = {"$gte": updated_range[0], "$lte": updated_range[1]}
+
+    if branch and branch.strip():
+        if role != "super_admin":
+            from app.core.exceptions import ForbiddenException
+            raise ForbiddenException("Branch filtering is only available to super admins")
+        from app.employees.service import get_user_ids_for_branch
+        branch_user_ids = await get_user_ids_for_branch(branch)
+        if not branch_user_ids:
+            return {
+                "summary": {
+                    "totalReplies": 0,
+                    "convertedCount": 0,
+                    "otherCount": 0,
+                    "interestedCount": 0,
+                    "notInterestedCount": 0,
+                },
+                "breakdown": [],
+            }
+        query["replyMarkedBy"] = {"$in": sorted(branch_user_ids)}
 
     if user_id and role:
         marker_scope = await _get_reply_marker_scope(user_id, role)
@@ -2003,6 +2059,12 @@ async def get_reply_stats(
                 "other": {
                     "$sum": {"$cond": [{"$eq": ["$replyReason", "other"]}, 1, 0]}
                 },
+                "interested": {
+                    "$sum": {"$cond": [{"$eq": ["$replyReason", "Interested"]}, 1, 0]}
+                },
+                "notInterested": {
+                    "$sum": {"$cond": [{"$eq": ["$replyReason", "Not Interested"]}, 1, 0]}
+                },
             }
         },
         {"$sort": {"total": -1}}
@@ -2015,6 +2077,8 @@ async def get_reply_stats(
     total_replies = sum(row["total"] for row in results)
     converted_count = sum(row["converted"] for row in results)
     other_count = sum(row["other"] for row in results)
+    interested_count = sum(row.get("interested", 0) for row in results)
+    not_interested_count = sum(row.get("notInterested", 0) for row in results)
 
     breakdown = []
     for r in results:
@@ -2036,6 +2100,8 @@ async def get_reply_stats(
             "totalReplies": r["total"],
             "converted": r["converted"],
             "other": r["other"],
+            "interested": r.get("interested", 0),
+            "notInterested": r.get("notInterested", 0),
         })
 
     return {
@@ -2043,6 +2109,8 @@ async def get_reply_stats(
             "totalReplies": total_replies,
             "convertedCount": converted_count,
             "otherCount": other_count,
+            "interestedCount": interested_count,
+            "notInterestedCount": not_interested_count,
         },
         "breakdown": breakdown
     }

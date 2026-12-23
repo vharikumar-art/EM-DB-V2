@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Query, status
 
 from app.core.dependencies import CurrentUser, get_current_user, require_write_access, resolve_employee_context, resolve_write_employee_context
-from app.core.exceptions import BadRequestException
+from app.core.exceptions import BadRequestException, ForbiddenException
 from app.email_accounts import service
 from app.email_accounts.schema import EmailAccountCreate, EmailAccountUpdate
 from app.schemas.common import ApiResponse
@@ -29,11 +29,18 @@ async def create_account(
 @router.get("", response_model=ApiResponse)
 async def list_accounts(
     employeeId: str | None = Query(default=None),
+    branch: str | None = Query(default=None),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """List email accounts. Admins can specify employeeId to view any employee's accounts."""
+    if branch and branch.strip() and current_user.role != "super_admin":
+        raise ForbiddenException("Branch filtering is only available to super admins")
     employee_id, is_admin = await resolve_employee_context(current_user, employeeId)
-    accounts = await service.list_accounts(employee_id if employee_id else None, is_admin)
+    accounts = await service.list_accounts(
+        employee_id if employee_id else None,
+        is_admin,
+        branch=branch,
+    )
     return ApiResponse(message="Email accounts fetched", data=accounts)
 
 

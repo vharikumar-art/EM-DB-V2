@@ -108,7 +108,7 @@ async def retry_campaign_reminder(
     campaign = await service.retry_automatic_reminder_campaign(
         campaign_id,
         employee_id,
-        is_admin,
+        is_admin, 
     )
     return ApiResponse(message="Automatic reminder setup checked", data=campaign)
 
@@ -118,6 +118,7 @@ async def list_campaigns(
     employeeId: str | None = Query(default=None),
     status: str | None = Query(default=None),
     profileId: str | None = Query(default=None),
+    branch: str | None = Query(default=None),
     params: PaginationParams = Depends(pagination_params),
     current_user: CurrentUser = Depends(get_current_user),
 ):
@@ -129,6 +130,7 @@ async def list_campaigns(
         params=params,
         status_filter=status,
         profile_id=profileId,
+        branch_filter=branch,
     )
     return ApiResponse(message="Campaigns fetched", data=result)
 

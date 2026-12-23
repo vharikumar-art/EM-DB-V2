@@ -106,3 +106,58 @@ def test_upload_history_merges_user_id_and_employee_id_logs(monkeypatch):
     assert result["todayStatus"][0]["sentCount"] == 5
     assert result["todayStatus"][0]["draftSentCount"] == 2
     assert result["todayStatus"][0]["reminderSentCount"] == 3
+
+
+def test_upload_history_filters_records_by_branch(monkeypatch):
+    now = datetime.now(timezone.utc)
+    logs = FakeLogsCollection([
+        {
+            "employeeId": "user-north",
+            "action": "UPLOAD",
+            "runDate": now,
+            "uploadedCount": 8,
+            "uniqueCount": 6,
+            "duplicateCount": 2,
+        },
+        {
+            "employeeId": "user-south",
+            "action": "UPLOAD",
+            "runDate": now,
+            "uploadedCount": 5,
+            "uniqueCount": 4,
+            "duplicateCount": 1,
+        },
+    ])
+    collections = {
+        "logs": logs,
+        "users": FakeCollection([
+            {"_id": "user-north", "name": "North User", "email": "north@example.com"},
+            {"_id": "user-south", "name": "South User", "email": "south@example.com"},
+        ]),
+        "employees": FakeCollection([
+            {"_id": "employee-north", "userId": "user-north"},
+            {"_id": "employee-south", "userId": "user-south"},
+        ]),
+        "campaigns": FakeCollection(),
+        "daily_send_stats": FakeDailySendStatsCollection(),
+    }
+    monkeypatch.setattr(service, "get_collection", lambda name: collections[name])
+    async def branch_scope(_branch):
+        return (
+            {"employee-north", "user-north"},
+            {"user-north"},
+            {"employee-north"},
+        )
+    monkeypatch.setattr(service, "_get_branch_dashboard_scope", branch_scope)
+
+    result = asyncio.run(
+        service.get_upload_history(
+            DashboardQuery(preset=DateRangePreset.TODAY),
+            branch="North",
+            current_user=CurrentUser("super-1", "super_admin"),
+        )
+    )
+
+    assert len(result["records"]) == 1
+    assert result["records"][0]["employeeId"] == "user-north"
+    assert result["totals"]["totalUploads"] == 8

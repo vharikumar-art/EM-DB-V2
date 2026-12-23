@@ -1,6 +1,8 @@
 import asyncio
+import re
 
 from app.campaigns import service
+from app.employees import service as employee_service
 from app.schemas.common import PaginationParams
 
 
@@ -45,11 +47,55 @@ class FakeCampaignsCollection:
 
     def _matching_documents(self, query):
         status = query.get("status")
+        employee_filter = query.get("employeeId")
         return [
             document
             for document in self.documents
             if status is None or document["status"] == status
+            if employee_filter is None
+            or document.get("employeeId") in employee_filter["$in"]
         ]
+
+
+class AsyncCursor:
+    def __init__(self, documents):
+        self.documents = documents
+
+    def __aiter__(self):
+        async def iterate():
+            for document in self.documents:
+                yield document
+
+        return iterate()
+
+
+class FakeBranchCollection:
+    def __init__(self, documents):
+        self.documents = documents
+
+    def find(self, query, *_args):
+        if "branch" in query:
+            branch_filter = query["branch"]
+            documents = [
+                document
+                for document in self.documents
+                if document.get("branch")
+                and re.search(
+                    branch_filter["$regex"],
+                    document["branch"],
+                    re.IGNORECASE,
+                )
+            ]
+        elif "userId" in query:
+            user_ids = query["userId"]["$in"]
+            documents = [
+                document
+                for document in self.documents
+                if document.get("userId") in user_ids
+            ]
+        else:
+            documents = []
+        return AsyncCursor(documents)
 
 
 def test_campaign_list_treats_all_sentinel_as_no_status_filter(monkeypatch):
@@ -86,3 +132,49 @@ def test_campaign_list_keeps_real_status_filter(monkeypatch):
 
     assert result.total == 1
     assert result.data[0]["status"] == "paused"
+
+
+def test_campaign_list_filters_by_owner_branch_and_respects_employee_scope(monkeypatch):
+    campaign_collection = FakeCampaignsCollection()
+    campaign_collection.documents = [
+        {"campaignName": "North campaign", "status": "completed", "employeeId": "north"},
+        {"campaignName": "South campaign", "status": "completed", "employeeId": "south"},
+    ]
+    employees = FakeBranchCollection([
+        {"_id": "north", "userId": "north-user"},
+        {"_id": "south", "branch": "South"},
+    ])
+    users = FakeBranchCollection([
+        {"_id": "north-user", "branch": "North", "role": "admin"},
+    ])
+    collections = {
+        "campaigns": campaign_collection,
+        "employees": employees,
+        "users": users,
+    }
+    monkeypatch.setattr(service, "get_collection", lambda name: collections[name])
+    monkeypatch.setattr(
+        employee_service,
+        "get_collection",
+        lambda name: collections[name],
+    )
+    monkeypatch.setattr(
+        employee_service,
+        "resolve_unknown_employee_ids",
+        lambda **_kwargs: _async_value([]),
+    )
+
+    result = asyncio.run(
+        service.list_campaigns(
+            employee_id=["north", "south"],
+            params=PaginationParams(page=1, pageSize=25),
+            branch_filter="nOrTh",
+        )
+    )
+
+    assert result.total == 1
+    assert result.data[0]["employeeId"] == "north"
+
+
+async def _async_value(value):
+    return value

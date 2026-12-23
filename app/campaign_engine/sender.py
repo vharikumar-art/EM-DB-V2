@@ -18,6 +18,8 @@ from email.mime.base import MIMEBase
 from email import encoders
 import os
 
+from app.utils.smtp_auth import authenticate_smtp
+
 logger = logging.getLogger("campaign_engine.sender")
 
 
@@ -37,6 +39,7 @@ class SMTPCredentials:
     smtp_host: str
     smtp_port: int
     use_tls: bool
+    prefer_plain_auth: bool = False
 
 
 def _build_mime_message(
@@ -150,7 +153,12 @@ def _send_sync(
         else:
             server = smtplib.SMTP_SSL(credentials.smtp_host, credentials.smtp_port, timeout=30)
 
-        server.login(credentials.email, credentials.password)
+        authenticate_smtp(
+            server,
+            credentials.email,
+            credentials.password,
+            prefer_plain=credentials.prefer_plain_auth,
+        )
         server.sendmail(credentials.email, [to], msg.as_string())
         server.quit()
 

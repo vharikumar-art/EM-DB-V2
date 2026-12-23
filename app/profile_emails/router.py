@@ -83,6 +83,7 @@ async def list_profile_emails(
     country: str | None = Query(default=None),
     domain: str | None = Query(default=None),
     employeeId: str | None = Query(default=None),
+    branch: str | None = Query(default=None),
     params: PaginationParams = Depends(pagination_params),
     current_user: CurrentUser = Depends(get_current_user),
 ):
@@ -97,6 +98,7 @@ async def list_profile_emails(
         search=search,
         country=country,
         domain=domain,
+        branch_filter=branch,
     )
     return ApiResponse(message="Profile emails fetched", data=result)
 

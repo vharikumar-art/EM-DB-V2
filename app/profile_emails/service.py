@@ -6,6 +6,7 @@ from bson import ObjectId
 
 from app.core.exceptions import BadRequestException, ForbiddenException, NotFoundException
 from app.database.mongodb import get_collection
+from app.employees.service import get_employee_ids_for_branch
 from app.email_master.service import (
     decrement_email_usage,
     mark_used_in_profile,
@@ -186,7 +187,7 @@ async def generate_list(
 
 async def list_profile_emails(
     profile_id: str,
-    employee_id: str,
+    employee_id: str | list[str] | None,
     is_admin: bool,
     params: PaginationParams,
     mail_type: str | None = None,
@@ -194,6 +195,7 @@ async def list_profile_emails(
     search: str | None = None,
     country: str | None = None,
     domain: str | None = None,
+    branch_filter: str | None = None,
 ) -> dict:
     # Ownership check
     await get_profile(profile_id, employee_id, is_admin)
@@ -201,6 +203,14 @@ async def list_profile_emails(
     col = get_collection(COLLECTION)
     query: dict = {"profileId": profile_id}
     or_filters: list[dict] = []
+
+    normalized_branch = branch_filter.strip() if branch_filter else ""
+    if normalized_branch:
+        allowed_employee_ids = await get_employee_ids_for_branch(
+            normalized_branch,
+            employee_id,
+        )
+        query["employeeId"] = {"$in": sorted(allowed_employee_ids)}
 
     if mail_type == ProfileEmailType.DRAFT.value:
         or_filters.append(

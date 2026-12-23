@@ -12,6 +12,7 @@ from app.core.exceptions import (
     NotFoundException,
 )
 from app.database.mongodb import get_collection
+from app.employees.service import get_employee_ids_for_branch
 from app.email_accounts.service import get_credentials_for_send
 from app.notifications.schema import NotificationType
 from app.notifications.service import create_notification
@@ -209,9 +210,19 @@ async def create_profile(employee_id: str, payload: ProfileCreate) -> dict:
     return serialize_doc(created)
 
 
-async def list_profiles(employee_id: str | list[str] | None) -> list[dict]:
+async def list_profiles(
+    employee_id: str | list[str] | None,
+    branch_filter: str | None = None,
+) -> list[dict]:
     profiles = get_collection(COLLECTION)
-    if employee_id is None:
+    normalized_branch = branch_filter.strip() if branch_filter else ""
+    if normalized_branch:
+        allowed_employee_ids = await get_employee_ids_for_branch(
+            normalized_branch,
+            employee_id,
+        )
+        query = {"employeeId": {"$in": sorted(allowed_employee_ids)}}
+    elif employee_id is None:
         query = {}
     elif isinstance(employee_id, list):
         query = {"employeeId": {"$in": employee_id}}
@@ -230,7 +241,11 @@ async def list_profiles(employee_id: str | list[str] | None) -> list[dict]:
     return results
 
 
-async def get_profile(profile_id: str, employee_id: str, is_admin: bool) -> dict:
+async def get_profile(
+    profile_id: str,
+    employee_id: str | list[str] | None,
+    is_admin: bool,
+) -> dict:
     profiles = get_collection(COLLECTION)
     doc = await profiles.find_one({"_id": to_object_id(profile_id)})
     if not doc:

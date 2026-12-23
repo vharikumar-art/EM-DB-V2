@@ -1,4 +1,6 @@
+import asyncio
 from datetime import datetime, timezone
+import re
 
 from app.core.dependencies import CurrentUser
 from app.core.exceptions import ConflictException, NotFoundException, ForbiddenException
@@ -8,10 +10,89 @@ from app.employees.schema import EmployeeCreate, EmployeeUpdate
 from app.users.model import UserRole
 from app.users.service import create_user
 from app.users.schema import UserCreate
-from app.users.unknown import UNKNOWN_MARKER
+from app.users.unknown import (
+    UNKNOWN_EMPLOYEE_ID,
+    UNKNOWN_MARKER,
+    resolve_unknown_employee_ids,
+)
 from app.utils.response import serialize_doc, to_object_id
 
 COLLECTION = "employees"
+
+
+async def get_employee_ids_for_branch(
+    branch: str,
+    employee_scope: str | list[str] | None = None,
+) -> set[str]:
+    branch_query = {
+        "$regex": f"^{re.escape(branch.strip())}$",
+        "$options": "i",
+    }
+    employees = get_collection(COLLECTION)
+    users = get_collection("users")
+
+    employee_ids = {
+        str(employee["_id"])
+        async for employee in employees.find(
+            {"branch": branch_query},
+            {"_id": 1},
+        )
+    }
+    branch_users = [
+        user
+        async for user in users.find(
+            {"branch": branch_query},
+            {"_id": 1},
+        )
+    ]
+    user_ids = [str(user["_id"]) for user in branch_users]
+    employee_ids.update(user_ids)
+    if user_ids:
+        employee_ids.update({
+            str(employee["_id"])
+            async for employee in employees.find(
+                {"userId": {"$in": user_ids}},
+                {"_id": 1},
+            )
+        })
+
+    employee_ids.update(
+        await resolve_unknown_employee_ids(branch=branch, include_all=False)
+    )
+    if employee_scope is None:
+        return employee_ids
+    if isinstance(employee_scope, list):
+        return employee_ids.intersection(employee_scope)
+    if employee_scope == UNKNOWN_EMPLOYEE_ID:
+        scoped_employee_ids = await resolve_unknown_employee_ids()
+        return employee_ids.intersection(scoped_employee_ids)
+    return employee_ids.intersection({employee_scope})
+
+
+async def get_user_ids_for_branch(branch: str) -> set[str]:
+    """Resolve all user IDs currently assigned to an exact branch."""
+    branch_query = {
+        "$regex": f"^{re.escape(branch.strip())}$",
+        "$options": "i",
+    }
+    employees = get_collection(COLLECTION)
+    users = get_collection("users")
+    mappings = get_collection("deleted_user_mappings")
+
+    branch_users, direct_employees, branch_mappings = await asyncio.gather(
+        users.find({"branch": branch_query}, {"_id": 1}).to_list(length=None),
+        employees.find({"branch": branch_query}, {"userId": 1}).to_list(length=None),
+        mappings.find({"branch": branch_query}, {"userId": 1}).to_list(length=None),
+    )
+
+    user_ids = {str(user["_id"]) for user in branch_users}
+    for employee in direct_employees:
+        if employee.get("userId"):
+            user_ids.add(str(employee["userId"]))
+    for mapping in branch_mappings:
+        if mapping.get("userId"):
+            user_ids.add(str(mapping["userId"]))
+    return user_ids
 
 
 async def create_employee(payload: EmployeeCreate, current_user: CurrentUser) -> dict:

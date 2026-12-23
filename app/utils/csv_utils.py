@@ -428,6 +428,16 @@ FIELD_ALIASES: dict[str, list[str]] = {
     "mailSource": ["mail source", "mailsource", "source", "email source"],
 }
 
+_FULL_NAME_PREFIX_PATTERN = re.compile(
+    r"^(?:(?:dr|mr|mrs|ms|miss|mx|prof(?:essor)?|rev(?:erend)?|sir|dame)\.?\s+)+",
+    flags=re.IGNORECASE,
+)
+
+
+def _normalize_full_name(value: str) -> str:
+    """Remove common honorifics at the start of an uploaded full name."""
+    return _FULL_NAME_PREFIX_PATTERN.sub("", value).strip()
+
 
 def normalize_domain_group(raw_value: str | None) -> list[str]:
     """Normalize category-like values such as 'IT, Data Science' into canonical labels."""
@@ -533,6 +543,7 @@ def validate_and_clean_rows(df: pd.DataFrame) -> tuple[list[dict[str, Any]], lis
     for _, row in df.iterrows():
         raw_email = str(row.get("email", "")).strip()
         record = {field: (str(row[field]).strip() if field in df.columns else "") for field in FIELD_ALIASES}
+        record["fullName"] = _normalize_full_name(record["fullName"])
 
         raw_domain_group = (
             record.get("domain_group")

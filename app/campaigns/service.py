@@ -9,6 +9,7 @@ from app.campaigns.time_format import (
 )
 from app.core.exceptions import BadRequestException, ForbiddenException, NotFoundException
 from app.database.mongodb import get_collection
+from app.employees.service import get_employee_ids_for_branch
 from app.notifications.schema import NotificationType
 from app.notifications.service import create_notification
 from app.profile_emails.model import ProfileEmailType, SendStatus
@@ -1341,11 +1342,19 @@ async def list_campaigns(
     params: PaginationParams,
     status_filter: str | None = None,
     profile_id: str | None = None,
+    branch_filter: str | None = None,
 ) -> dict:
     campaigns = get_collection(COLLECTION)
     query: dict = {}
 
-    if employee_id is not None:
+    normalized_branch = branch_filter.strip() if branch_filter else ""
+    if normalized_branch:
+        allowed_employee_ids = await get_employee_ids_for_branch(
+            normalized_branch,
+            employee_id,
+        )
+        query["employeeId"] = {"$in": sorted(allowed_employee_ids)}
+    elif employee_id is not None:
         if isinstance(employee_id, list):
             query["employeeId"] = {"$in": employee_id}
         elif employee_id == UNKNOWN_EMPLOYEE_ID:

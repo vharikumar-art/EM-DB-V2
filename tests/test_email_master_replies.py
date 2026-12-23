@@ -381,8 +381,106 @@ class EmailMasterReplyTests(unittest.TestCase):
         self.assertEqual(options["replyMarkedByNames"], [{"value": "VHK", "label": "VHK"}])
         self.assertEqual(
             [item["value"] for item in options["updatedTimePresets"]],
-            ["last_7_days", "last_15_days", "last_30_days", "custom"],
+            ["all_time", "last_7_days", "last_15_days", "last_30_days", "custom"],
         )
+
+    def test_uploader_stats_scopes_by_branch(self):
+        class UploaderStatsCollection:
+            def __init__(self):
+                self.pipeline = None
+
+            def aggregate(self, pipeline, **kwargs):
+                self.pipeline = pipeline
+                return FakeAggregateCursor([])
+
+        collection = UploaderStatsCollection()
+        with (
+            patch.object(service, "get_collection", return_value=collection),
+            patch(
+                "app.employees.service.get_user_ids_for_branch",
+                new_callable=AsyncMock,
+                return_value={"user-north"},
+            ),
+        ):
+            result = asyncio.run(service.get_uploader_stats(branch="North"))
+
+        self.assertEqual(collection.pipeline[0]["$match"]["uploadedBy"], {
+            "$in": ["user-north"]
+        })
+        self.assertEqual(result, {"stats": []})
+
+    def test_reply_stats_scopes_by_branch_for_super_admin(self):
+        class BranchReplyStatsCollection:
+            def __init__(self):
+                self.pipeline = None
+
+            def aggregate(self, pipeline, **kwargs):
+                self.pipeline = pipeline
+                return FakeAggregateCursor([])
+
+        collection = BranchReplyStatsCollection()
+        with (
+            patch.object(service, "get_collection", return_value=collection),
+            patch(
+                "app.employees.service.get_user_ids_for_branch",
+                new_callable=AsyncMock,
+                return_value={"user-north"},
+            ),
+        ):
+            result = asyncio.run(
+                service.get_reply_stats(
+                    user_id="super-1",
+                    role="super_admin",
+                    branch="North",
+                )
+            )
+
+        self.assertEqual(collection.pipeline[0]["$match"]["replyMarkedBy"], {
+            "$in": ["user-north"]
+        })
+        self.assertEqual(result["summary"]["totalReplies"], 0)
+
+    def test_reply_stats_all_time_has_no_date_filter(self):
+        class AllTimeReplyStatsCollection:
+            def __init__(self):
+                self.pipeline = None
+
+            def aggregate(self, pipeline, **kwargs):
+                self.pipeline = pipeline
+                return FakeAggregateCursor([])
+
+        collection = AllTimeReplyStatsCollection()
+        with patch.object(service, "get_collection", return_value=collection):
+            asyncio.run(service.get_reply_stats(updated_time="all_time"))
+
+        self.assertNotIn("updatedAt", collection.pipeline[0]["$match"])
+
+    def test_reply_stats_apply_custom_updated_date_range(self):
+        class DateReplyStatsCollection:
+            def __init__(self):
+                self.pipeline = None
+
+            def aggregate(self, pipeline, **kwargs):
+                self.pipeline = pipeline
+                return FakeAggregateCursor([])
+
+        collection = DateReplyStatsCollection()
+        with patch.object(service, "get_collection", return_value=collection):
+            asyncio.run(
+                service.get_reply_stats(
+                    updated_time="custom",
+                    updated_start_date=date(2026, 1, 1),
+                    updated_end_date=date(2026, 1, 31),
+                )
+            )
+
+        date_match = collection.pipeline[0]["$match"]["updatedAt"]
+        self.assertEqual(date_match["$gte"], datetime(
+            2026, 1, 1, 0, 0, tzinfo=timezone.utc
+        ))
+        self.assertEqual(date_match["$lte"], datetime(
+            2026, 1, 31, 23, 59, 59, 999999, tzinfo=timezone.utc
+        ))
 
     def test_reply_stats_calculates_summary_from_single_aggregation(self):
         class ReplyStatsCollection:
@@ -399,12 +497,16 @@ class EmailMasterReplyTests(unittest.TestCase):
                             "total": 3,
                             "converted": 1,
                             "other": 1,
+                            "interested": 1,
+                            "notInterested": 0,
                         },
                         {
                             "_id": {"markedBy": "user-2", "markedByName": "Alex"},
                             "total": 2,
                             "converted": 2,
                             "other": 0,
+                            "interested": 0,
+                            "notInterested": 1,
                         },
                     ]
                 )
@@ -431,7 +533,13 @@ class EmailMasterReplyTests(unittest.TestCase):
         )
         self.assertEqual(
             result["summary"],
-            {"totalReplies": 5, "convertedCount": 3, "otherCount": 1},
+            {
+                "totalReplies": 5,
+                "convertedCount": 3,
+                "otherCount": 1,
+                "interestedCount": 1,
+                "notInterestedCount": 1,
+            },
         )
 
     def test_update_reply_can_clear_status(self):

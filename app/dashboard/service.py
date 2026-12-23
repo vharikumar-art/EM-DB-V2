@@ -1,4 +1,6 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
+import re
 
 from app.campaigns.model import CampaignStatus
 from app.dashboard.roles import is_admin_dashboard_role, is_super_admin_role
@@ -680,7 +682,149 @@ async def get_admin_scoped_dashboard(admin_user_id: str, query: DashboardQuery) 
 # Admin dashboard (for 'super_admin' role - global view)
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def get_admin_dashboard(query: DashboardQuery) -> dict:
+async def _get_branch_dashboard_scope(
+    branch: str,
+) -> tuple[set[str], set[str], set[str]]:
+    branch_query = {
+        "$regex": f"^{re.escape(branch.strip())}$",
+        "$options": "i",
+    }
+
+    users = get_collection("users")
+    employees = get_collection("employees")
+    mappings = get_collection("deleted_user_mappings")
+
+    branch_users, direct_employees, branch_mappings = await asyncio.gather(
+        users.find(
+            {"branch": branch_query},
+            {"_id": 1},
+        ).to_list(length=None),
+        employees.find(
+            {"branch": branch_query},
+            {"userId": 1, "branch": 1},
+        ).to_list(length=None),
+        mappings.find(
+            {"branch": branch_query},
+            {"userId": 1, "employeeId": 1},
+        ).to_list(length=None),
+    )
+
+    user_ids = {str(user["_id"]) for user in branch_users}
+    branch_user_values = [user["_id"] for user in branch_users] + list(user_ids)
+    linked_employees = (
+        await employees.find(
+            {"userId": {"$in": branch_user_values}},
+            {"userId": 1, "branch": 1},
+        ).to_list(length=None)
+        if branch_user_values
+        else []
+    )
+
+    employee_by_id = {str(employee["_id"]): employee for employee in direct_employees}
+    employee_by_user = {
+        str(employee.get("userId")): employee
+        for employee in linked_employees
+        if employee.get("userId")
+    }
+    effective_user_ids = {
+        user_id
+        for user_id in user_ids
+        if not employee_by_user.get(user_id, {}).get("branch")
+        or str(employee_by_user[user_id]["branch"]).strip().casefold()
+        == branch.strip().casefold()
+    }
+    for user_id in effective_user_ids:
+        employee = employee_by_user.get(user_id)
+        if employee and not employee.get("branch"):
+            employee_by_id[str(employee["_id"])] = employee
+
+    user_ids = effective_user_ids
+    for employee in employee_by_id.values():
+        if employee.get("userId"):
+            user_ids.add(str(employee["userId"]))
+
+    employee_ids = set(employee_by_id)
+    owner_ids = employee_ids | user_ids
+    for mapping in branch_mappings:
+        for field in ("userId", "employeeId"):
+            if mapping.get(field):
+                owner_ids.add(str(mapping[field]))
+        if mapping.get("userId"):
+            user_ids.add(str(mapping["userId"]))
+
+    return owner_ids, user_ids, employee_ids
+
+
+async def _get_admin_dashboard_send_counts(
+    employee_ids: list[str] | None,
+    now: datetime,
+) -> dict:
+    if employee_ids == []:
+        return {
+            "overallSent": 0,
+            "currentWeekSent": 0,
+            "currentMonthSent": 0,
+            "lastMonthSent": 0,
+            "lastWeekSent": 0,
+            "sentTypeCounts": _empty_sent_type_period_counts(),
+        }
+
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    periods = {
+        "today": (today_start, today_start),
+        "currentWeek": _get_current_week_range(now),
+        "lastWeek": _get_last_week_range(now),
+        "currentMonth": _get_current_month_range(now),
+        "lastMonth": _get_last_month_range(now),
+    }
+    group = {
+        "_id": None,
+        "overallSent": {"$sum": {"$ifNull": ["$sentCount", 0]}},
+    }
+    for period, (start, end) in periods.items():
+        end_exclusive = end + timedelta(days=1)
+        group[f"{period}Sent"] = _sent_stats_period_sum_expression(
+            "sentCount",
+            start,
+            end_exclusive,
+        )
+        group[f"{period}DraftSent"] = _sent_stats_period_sum_expression(
+            "draftSentCount",
+            start,
+            end_exclusive,
+        )
+        group[f"{period}ReminderSent"] = _sent_stats_period_sum_expression(
+            "reminderSentCount",
+            start,
+            end_exclusive,
+        )
+
+    match = (
+        {"employeeId": {"$in": employee_ids}}
+        if employee_ids is not None
+        else {}
+    )
+    rows = await get_collection("daily_send_stats").aggregate(
+        [{"$match": match}, {"$group": group}]
+    ).to_list(length=1)
+    result = rows[0] if rows else {}
+    return {
+        "overallSent": int(result.get("overallSent") or 0),
+        "currentWeekSent": int(result.get("currentWeekSent") or 0),
+        "currentMonthSent": int(result.get("currentMonthSent") or 0),
+        "lastMonthSent": int(result.get("lastMonthSent") or 0),
+        "lastWeekSent": int(result.get("lastWeekSent") or 0),
+        "sentTypeCounts": {
+            key: int(result.get(key) or 0)
+            for key in _empty_sent_type_period_counts()
+        },
+    }
+
+
+async def get_admin_dashboard(
+    query: DashboardQuery,
+    branch: str | None = None,
+) -> dict:
     employees  = get_collection("employees")
     master     = get_collection("email_master")
     pe_col     = get_collection("profile_emails")
@@ -688,259 +832,76 @@ async def get_admin_dashboard(query: DashboardQuery) -> dict:
     profiles   = get_collection("profiles")
     logs       = get_collection("logs")
     accounts   = get_collection("email_accounts")
-    send_stats = get_collection("daily_send_stats")
 
-    start_dt, end_dt = resolve_date_range(query)
-    range_match = {"createdAt": {"$gte": start_dt, "$lte": end_dt}}
+    normalized_branch = branch.strip() if branch else ""
+    branch_employee_ids = None
+    branch_user_ids = None
+    branch_employee_records = None
+    employee_match = {}
+    uploader_match = {}
+    if normalized_branch:
+        (
+            branch_employee_ids,
+            branch_user_ids,
+            branch_employee_records,
+        ) = await _get_branch_dashboard_scope(normalized_branch)
+        employee_match = {"employeeId": {"$in": sorted(branch_employee_ids)}}
+        uploader_match = {"uploadedBy": {"$in": sorted(branch_user_ids)}}
 
-    # ── Global totals for super_admin ───────────────────────────────────────────
-    total_employees   = await employees.count_documents({})
-    total_uploads     = await master.count_documents({})
-    total_unique      = await master.count_documents({"isDuplicate": False})
+    async def count_total_employees() -> int:
+        if branch_employee_records is not None:
+            return len(branch_employee_records)
+        return await employees.count_documents({})
 
-    # Get total duplicates from logs (this is where duplicate count is stored)
     duplicates_pipeline = [
-        {"$match": {"action": "UPLOAD"}},
+        {"$match": {"action": "UPLOAD", **employee_match}},
         {"$group": {"_id": None, "total": {"$sum": "$duplicateCount"}}}
     ]
-    duplicates_result = await logs.aggregate(duplicates_pipeline).to_list(length=1)
-    total_duplicates = duplicates_result[0]["total"] if duplicates_result else 0
-
-    # Count unique campaigns (by campaignName, not all status instances)
-    total_campaigns = await campaigns.count_documents({})
-
-    running_campaigns = await campaigns.count_documents({
-        "status": {"$in": [CampaignStatus.RUNNING.value, CampaignStatus.PROCESSING.value]}
-    })
-    total_accounts    = await accounts.count_documents({"isActive": True})
-    total_profiles    = await profiles.count_documents({})  # Count all profiles
-
-    # Total sent to profiles (count of profile_emails records)
-    total_sent_profiles = await pe_col.count_documents({})
-
-    # ── Overall Sent (All Time) — immutable daily_send_stats ────────────────────────
-    overall_sent_pipeline = [
-        {"$match": {}},
-        {"$group": {"_id": None, "total": {"$sum": "$sentCount"}}},
-    ]
-    overall_sent_res = await send_stats.aggregate(overall_sent_pipeline).to_list(length=1)
-    overall_sent = overall_sent_res[0]["total"] if overall_sent_res else 0
-
-    # ── Current Week Sent (Monday–Sunday) — immutable daily_send_stats ───────────
     now = datetime.now(timezone.utc)
-    week_start, week_end = _get_current_week_range(now)
-    week_start_str = week_start.strftime("%Y-%m-%d")
-    week_end_str = week_end.strftime("%Y-%m-%d")
 
-    weekly_sent_pipeline = [
-        {
-            "$match": {
-                "date": {"$gte": week_start_str, "$lte": week_end_str},
-            }
-        },
-        {"$group": {"_id": None, "total": {"$sum": "$sentCount"}}},
-    ]
-    weekly_sent_res = await send_stats.aggregate(weekly_sent_pipeline).to_list(length=1)
-    current_week_sent = weekly_sent_res[0]["total"] if weekly_sent_res else 0
-
-    month_start, month_end = _get_current_month_range(now)
-    monthly_sent_pipeline = [
-        {
-            "$match": {
-                "date": {
-                    "$gte": month_start.strftime("%Y-%m-%d"),
-                    "$lte": month_end.strftime("%Y-%m-%d"),
-                },
-            }
-        },
-        {"$group": {"_id": None, "total": {"$sum": "$sentCount"}}},
-    ]
-    monthly_sent_res = await send_stats.aggregate(monthly_sent_pipeline).to_list(length=1)
-    current_month_sent = monthly_sent_res[0]["total"] if monthly_sent_res else 0
-
-    last_month_start, last_month_end = _get_last_month_range(now)
-    last_monthly_sent_pipeline = [
-        {
-            "$match": {
-                "date": {
-                    "$gte": last_month_start.strftime("%Y-%m-%d"),
-                    "$lte": last_month_end.strftime("%Y-%m-%d"),
-                },
-            }
-        },
-        {"$group": {"_id": None, "total": {"$sum": "$sentCount"}}},
-    ]
-    last_monthly_sent_res = await send_stats.aggregate(last_monthly_sent_pipeline).to_list(length=1)
-    last_month_sent = last_monthly_sent_res[0]["total"] if last_monthly_sent_res else 0
-
-    last_week_start, last_week_end = _get_last_week_range(now)
-    last_weekly_sent_pipeline = [
-        {
-            "$match": {
-                "date": {
-                    "$gte": last_week_start.strftime("%Y-%m-%d"),
-                    "$lte": last_week_end.strftime("%Y-%m-%d"),
-                },
-            }
-        },
-        {"$group": {"_id": None, "total": {"$sum": "$sentCount"}}},
-    ]
-    last_weekly_sent_res = await send_stats.aggregate(last_weekly_sent_pipeline).to_list(length=1)
-    last_week_sent = last_weekly_sent_res[0]["total"] if last_weekly_sent_res else 0
-
-    sent_type_counts = await _get_sent_type_period_counts(now=now)
-
-    # Active profiles
-    active_profiles = await profiles.count_documents({"isActive": True})
-
-    # ── Employee upload ranking ───────────────────────────────────────────────
-    ranking_pipeline = [
-        {"$group": {"_id": "$employeeId", "uploadedCount": {"$sum": 1}}},
-        {"$sort": {"uploadedCount": -1}},
-        {"$limit": 20},
-    ]
-    ranking_rows = await master.aggregate(ranking_pipeline).to_list(length=20)
-
-    sent_by_emp_pipeline = [
-        {
-            "$match": {
-                "action": "CAMPAIGN_COMPLETED",
-            }
-        },
-        {"$group": {"_id": "$employeeId", "sentCount": {"$sum": "$sentCount"}}},
-    ]
-    sent_by_emp = {
-        row["_id"]: row["sentCount"]
-        async for row in logs.aggregate(sent_by_emp_pipeline)
-    }
-
-    employee_ranking = []
-    for row in ranking_rows:
-        emp_id   = row["_id"]
-        emp_name = await _employee_name(emp_id)
-        employee_ranking.append(
-            {
-                "employeeId":    emp_id,
-                "employeeName":  emp_name,
-                "uploadedCount": row["uploadedCount"],
-                "sentCount":     sent_by_emp.get(emp_id, 0),
-            }
-        )
-
-    # ── Last-7-days upload ranking (always fixed window) ─────────────────────
-    now          = datetime.now(timezone.utc)
-    last_7_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
-    top7_pipeline = [
-        {"$match": {"createdAt": {"$gte": last_7_start}}},
-        {"$group": {"_id": "$employeeId", "uploadedCount": {"$sum": 1}}},
-        {"$sort": {"uploadedCount": -1}},
-        {"$limit": 10},
-    ]
-    top7_rows = await master.aggregate(top7_pipeline).to_list(length=10)
-    top7_ranking = []
-    for row in top7_rows:
-        emp_name = await _employee_name(row["_id"])
-        top7_ranking.append(
-            {
-                "employeeId":    row["_id"],
-                "employeeName":  emp_name,
-                "uploadedCount": row["uploadedCount"],
-            }
-        )
-
-    # ── Campaign performance per employee ─────────────────────────────────────
-    campaign_perf_pipeline = [
-        {"$match": {"createdAt": {"$gte": start_dt, "$lte": end_dt}}},
-        {
-            "$group": {
-                "_id":           "$employeeId",
-                "totalCampaigns": {"$sum": 1},
-                "totalSent":     {"$sum": "$sent"},
-            }
-        },
-        {"$sort": {"totalSent": -1}},
-        {"$limit": 20},
-    ]
-    campaign_perf_rows = await campaigns.aggregate(campaign_perf_pipeline).to_list(length=20)
-    campaign_performance = []
-    for row in campaign_perf_rows:
-        emp_name = await _employee_name(row["_id"])
-        campaign_performance.append(
-            {
-                "employeeId":     row["_id"],
-                "employeeName":   emp_name,
-                "totalCampaigns": row["totalCampaigns"],
-                "totalSent":      row["totalSent"],
-            }
-        )
-
-    # ── Detailed employee performance ──────────────────────────────────────────
-    employee_performance = []
-
-    # Pre-fetch users for name mapping to avoid N+1 query overhead
-    users_col = get_collection("users")
-    user_map = {str(u["_id"]): u.get("name", "Unknown") async for u in users_col.find()}
-
-    async for emp in employees.find():
-        emp_id = str(emp["_id"])
-        user_id = str(emp.get("userId", "")) if emp.get("userId") else None
-        emp_name = user_map.get(user_id, "Unknown") if user_id else "Unknown"
-
-        # Get uploads (count by userId who uploaded)
-        total_emp_uploads = await master.count_documents({
-            "uploadedBy": user_id
-        }) if user_id else 0
-
-        # Get duplicate count from logs for this employee (by userId)
-        emp_duplicates_pipeline = [
-            {
-                "$match": {
-                    "employeeId": emp_id,
-                    "action": "UPLOAD",
-                }
+    sent_count_employee_ids = (
+        sorted(branch_employee_ids) if branch_employee_ids is not None else None
+    )
+    (
+        total_employees,
+        total_uploads,
+        total_unique,
+        duplicates_result,
+        total_campaigns,
+        running_campaigns,
+        total_accounts,
+        total_profiles,
+        total_sent_profiles,
+        active_profiles,
+        send_counts,
+    ) = await asyncio.gather(
+        count_total_employees(),
+        master.count_documents(uploader_match),
+        master.count_documents({**uploader_match, "isDuplicate": False}),
+        logs.aggregate(duplicates_pipeline).to_list(length=1),
+        campaigns.count_documents(employee_match),
+        campaigns.count_documents({
+            **employee_match,
+            "status": {
+                "$in": [
+                    CampaignStatus.RUNNING.value,
+                    CampaignStatus.PROCESSING.value,
+                ]
             },
-            {"$group": {"_id": None, "total": {"$sum": "$duplicateCount"}}}
-        ]
-        emp_duplicates_result = await logs.aggregate(emp_duplicates_pipeline).to_list(length=1)
-        emp_duplicates = emp_duplicates_result[0]["total"] if emp_duplicates_result else 0
-
-        # Get sent to profiles (total records added to profile_emails from email_master)
-        emp_sent_profiles = await pe_col.count_documents({
-            "employeeId": emp_id,
-        })
-
-        # Get actually sent (sendStatus: sent)
-        emp_sent = await pe_col.count_documents({
-            "employeeId": emp_id,
-            "sendStatus": "sent",
-        })
-
-        # Get employee's profiles count (using employeeId)
-        emp_total_profiles = await profiles.count_documents({
-            "employeeId": emp_id
-        })
-
-        # Each campaign document is one campaign, even when names are reused.
-        emp_total_campaigns = await campaigns.count_documents({"employeeId": emp_id})
-
-        # Get employee's running campaigns (status: "running", using employeeId)
-        emp_running_campaigns = await campaigns.count_documents({
-            "employeeId": emp_id,
-            "status": {"$in": [CampaignStatus.RUNNING.value, CampaignStatus.PROCESSING.value]}
-        })
-
-        employee_performance.append({
-            "employeeId": emp_id,
-            "employeeName": emp_name,
-            "totalUploads": total_emp_uploads,
-            "totalDuplicates": emp_duplicates,
-            "totalSentToProfiles": emp_sent_profiles,
-            "totalSent": emp_sent,
-            "totalProfiles": emp_total_profiles,
-            "totalCampaigns": emp_total_campaigns,
-            "runningCampaigns": emp_running_campaigns,
-            "successRate": round((emp_sent / emp_sent_profiles * 100), 1) if emp_sent_profiles > 0 else 0
-        })
+        }),
+        accounts.count_documents({"isActive": True, **employee_match}),
+        profiles.count_documents(employee_match),
+        pe_col.count_documents(employee_match),
+        profiles.count_documents({"isActive": True, **employee_match}),
+        _get_admin_dashboard_send_counts(sent_count_employee_ids, now),
+    )
+    total_duplicates = duplicates_result[0]["total"] if duplicates_result else 0
+    overall_sent = send_counts["overallSent"]
+    current_week_sent = send_counts["currentWeekSent"]
+    current_month_sent = send_counts["currentMonthSent"]
+    last_month_sent = send_counts["lastMonthSent"]
+    last_week_sent = send_counts["lastWeekSent"]
+    sent_type_counts = send_counts["sentTypeCounts"]
 
     return {
         "totalEmployees":      total_employees,
@@ -964,8 +925,9 @@ async def get_admin_dashboard(query: DashboardQuery) -> dict:
         ),
         **sent_type_counts,
         # Overall metrics (not date-filtered)
-        "overallEmailMaster":  await master.count_documents({}),
-        "overallProfileEmails": await pe_col.count_documents({}),
+        "overallEmailMaster": await master.count_documents(uploader_match),
+        "overallProfileEmails": await pe_col.count_documents(employee_match),
+        **({"branch": normalized_branch} if normalized_branch else {}),
     }
 
 
@@ -1084,6 +1046,7 @@ async def get_upload_history(
     page: int = 1,
     page_size: int = 20,
     current_user=None,
+    branch: str | None = None,
 ) -> dict:
     """Fetch paginated upload history from logs, grouped by employee per day."""
     logs = get_collection("logs")
@@ -1096,6 +1059,11 @@ async def get_upload_history(
     is_global = scope["is_global"]
     scope_user_ids = set(scope["scope_user_ids"])
     scope_emp_ids = set(scope["scope_emp_ids"])
+
+    branch_owner_ids: set[str] | None = None
+    if branch and branch.strip():
+        _, branch_user_ids, branch_employee_ids = await _get_branch_dashboard_scope(branch.strip())
+        branch_owner_ids = set(branch_user_ids) | set(branch_employee_ids)
 
     start_dt, end_dt = resolve_date_range(query)
 
@@ -1131,6 +1099,10 @@ async def get_upload_history(
     async for log in logs.aggregate(pipeline):
         logged_id = str(log.get("employeeId", ""))
         emp_id = emp_to_user.get(logged_id, logged_id)
+
+        if branch_owner_ids is not None:
+            if logged_id not in branch_owner_ids and emp_id not in branch_owner_ids:
+                continue
 
         # Older /emails uploads store employees._id; newer email-master uploads
         # store users._id. Normalize both to userId for consistent display.

@@ -19,7 +19,7 @@ router = APIRouter(prefix="/achievements", tags=["Achievements"])
 async def get_achievements_leaderboard(
     metric: AchievementMetric | None = Query(
         default=None,
-        description="Leaderboard metric: mail uploads, converted replies, or both",
+        description="Leaderboard metric: uploaded emails, converted clients, or replied clients",
     ),
     scope: AchievementScope | None = Query(
         default=None,
@@ -34,9 +34,13 @@ async def get_achievements_leaderboard(
     is_employee = current_user.role == "employee"
     if current_user.role not in {"employee", "admin", "super_admin"}:
         raise ForbiddenException("You do not have access to the leaderboard")
+    if isinstance(metric, str) and metric not in service.METRICS:
+        raise BadRequestException(
+            f"metric must be one of {', '.join(service.METRICS)}"
+        )
     if is_employee and any(
         value is not None
-        for value in (metric, scope, branch, startDate, endDate)
+        for value in (scope, branch, startDate, endDate)
     ):
         raise BadRequestException("Employees cannot apply leaderboard filters")
     if (startDate is None) != (endDate is None):
@@ -44,7 +48,7 @@ async def get_achievements_leaderboard(
     if startDate and endDate and startDate > endDate:
         raise BadRequestException("startDate must be on or before endDate")
 
-    selected_metric = metric or ("both" if is_employee else "mail")
+    selected_metric = metric if isinstance(metric, str) else "mail"
     selected_scope = "branch" if is_employee else scope or (
         "global" if current_user.role == "super_admin" else "branch"
     )

@@ -42,6 +42,45 @@ class FakeMaster:
         ])
 
 
+def test_csv_download_stream_respects_its_timeout():
+    class SlowCursor(FakeCursor):
+        async def to_list(self, length):
+            await asyncio.sleep(0.05)
+            return await super().to_list(length)
+
+    class SlowMaster(FakeMaster):
+        def find(self, query, *_args):
+            self.query = query
+            return SlowCursor([])
+
+    async def run():
+        with (
+            patch.object(router.service, "get_collection", return_value=SlowMaster()),
+            patch.object(router.settings, "EMAIL_MASTER_DOWNLOAD_TIMEOUT_SECONDS", 0.001),
+        ):
+            response = await router.download_emails(
+                format="csv",
+                country=None,
+                state=None,
+                domain=None,
+                university=None,
+                mailSource=None,
+                search=None,
+                includeDuplicates=True,
+                dateFilter=False,
+                dateRange=None,
+                startDate=None,
+                endDate=None,
+                current_user=None,
+            )
+            iterator = response.body_iterator.__aiter__()
+            assert await anext(iterator)
+            with pytest.raises(TimeoutError):
+                await anext(iterator)
+
+    asyncio.run(run())
+
+
 def test_csv_download_streams_header_once_and_all_rows():
     async def run():
         with patch.object(router.service, "get_collection", return_value=FakeMaster()):
