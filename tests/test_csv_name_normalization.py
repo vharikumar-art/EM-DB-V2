@@ -27,8 +27,8 @@ def test_upload_removes_leading_honorifics_from_full_name():
 
 def test_upload_accepts_publisher_and_journal_fields():
     csv_bytes = (
-        b"Email,Publisher,Journal Name,Journal Source Website,Google Scholar Link\n"
-        b"author@example.com,Springer Nature,Nature,https://nature.com,"
+        b"Email,University,University Link,Publisher,Journal Name,Journal Source Website,Google Scholar Link\n"
+        b"author@example.com,Stanford University,https://www.stanford.edu,Springer Nature,Nature,https://nature.com,"
         b"https://scholar.google.com/citations?id=author"
     )
 
@@ -38,6 +38,8 @@ def test_upload_accepts_publisher_and_journal_fields():
     assert invalid_rows == []
     assert len(valid_rows) == 1
     row = valid_rows[0]
+    assert row["university"] == "Stanford University"
+    assert row["universityLink"] == "https://www.stanford.edu"
     assert row["publisher"] == "Springer Nature"
     assert row["journalName"] == "Nature"
     assert row["journalSourceWebsite"] == "https://nature.com"
@@ -50,6 +52,8 @@ def test_upload_accepts_publisher_and_journal_fields():
         uploaded_by_name="Test User",
         row=row,
     )
+    assert document["university"] == "Stanford University"
+    assert document["universityLink"] == "https://www.stanford.edu"
     assert document["publisher"] == "Springer Nature"
     assert document["journalName"] == "Nature"
     assert document["journalSourceWebsite"] == "https://nature.com"

@@ -28,6 +28,7 @@ async def create_indexes() -> None:
     await db["email_master"].create_index("mailSource")          # used in distinct + filter
     await db["email_master"].create_index("industry")
     await db["email_master"].create_index("university")
+    await db["email_master"].create_index("universityLink")
     await db["email_master"].create_index("publisher")
     await db["email_master"].create_index("journalName")
     await db["email_master"].create_index("journalSourceWebsite")

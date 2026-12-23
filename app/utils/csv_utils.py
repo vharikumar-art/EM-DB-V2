@@ -414,6 +414,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
     "fullName": ["fullname", "full name", "name"],
     "email": ["email", "email address"],
     "university": ["university", "organization"],
+    "universityLink": ["university link", "universitylink", "university url", "university website"],
     "website": ["website", "url"],
     "publisher": ["publisher"],
     "journalName": ["journal name", "journalname", "journal"],

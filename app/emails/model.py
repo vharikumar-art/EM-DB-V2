@@ -9,6 +9,7 @@ def build_email_document(employee_id: str, upload_batch: str, is_duplicate: bool
         "fullName": row.get("fullName", ""),
         "email": row["email"],
         "university": row.get("university", ""),
+        "universityLink": row.get("universityLink", ""),
         "website": row.get("website", ""),
         "publisher": row.get("publisher", ""),
         "journalName": row.get("journalName", ""),

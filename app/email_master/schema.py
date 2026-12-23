@@ -11,6 +11,7 @@ class EmailMasterOut(BaseModel):
     fullName: str = ""
     email: str
     university: str = ""
+    universityLink: str = ""
     website: str = ""
     publisher: str = ""
     journalName: str = ""
@@ -85,6 +86,7 @@ class EmailMasterUpdate(BaseModel):
     """Editable contact fields on an email_master record. Email address cannot be changed."""
     fullName: str | None = None
     university: str | None = None
+    universityLink: str | None = None
     website: str | None = None
     publisher: str | None = None
     journalName: str | None = None

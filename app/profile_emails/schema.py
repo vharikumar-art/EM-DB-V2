@@ -13,6 +13,7 @@ class ProfileEmailOut(BaseModel):
     fullName: str = ""
     email: str
     university: str = ""
+    universityLink: str = ""
     website: str = ""
     publisher: str = ""
     journalName: str = ""

@@ -38,6 +38,7 @@ def build_profile_email_document(
         "fullName": record.get("fullName", ""),
         "email": record["email"],
         "university": record.get("university", ""),
+        "universityLink": record.get("universityLink", ""),
         "website": record.get("website", ""),
         "publisher": record.get("publisher", ""),
         "journalName": record.get("journalName", ""),

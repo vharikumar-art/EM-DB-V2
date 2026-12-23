@@ -8,6 +8,7 @@ class EmailRecordOut(BaseModel):
     fullName: str
     email: str
     university: str
+    universityLink: str = ""
     website: str
     country: str
     state: str

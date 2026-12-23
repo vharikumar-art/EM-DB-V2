@@ -1058,7 +1058,7 @@ async def update_email(email_id: str, update_data: dict) -> dict:
     profile_emails_col = get_collection("profile_emails")
     # Only copy fields that exist in profile_emails schema/model
     allowed_profile_fields = {
-        "fullName", "university", "website", "country", "state",
+        "fullName", "university", "universityLink", "website", "country", "state",
         "city", "domain", "industry", "designation", "phone", "linkedin",
         "publisher", "journalName", "journalSourceWebsite", "googleScholarLink",
     }
