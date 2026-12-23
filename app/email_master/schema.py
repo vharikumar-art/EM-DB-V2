@@ -12,6 +12,10 @@ class EmailMasterOut(BaseModel):
     email: str
     university: str = ""
     website: str = ""
+    publisher: str = ""
+    journalName: str = ""
+    journalSourceWebsite: str = ""
+    googleScholarLink: str = ""
     country: str = ""
     state: str = ""
     city: str = ""
@@ -82,6 +86,10 @@ class EmailMasterUpdate(BaseModel):
     fullName: str | None = None
     university: str | None = None
     website: str | None = None
+    publisher: str | None = None
+    journalName: str | None = None
+    journalSourceWebsite: str | None = None
+    googleScholarLink: str | None = None
     country: str | None = None
     state: str | None = None
     city: str | None = None

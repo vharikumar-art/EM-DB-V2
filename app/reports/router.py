@@ -31,6 +31,7 @@ def _employee_scope_query(employee_ids: str | list[str] | None, is_admin: bool) 
 EMAIL_MASTER_FIELDS = [
     "fullName", "email", "university", "website", "country", "state", "city",
     "domain", "industry", "designation", "phone", "linkedin",
+    "publisher", "journalName", "journalSourceWebsite", "googleScholarLink",
     "uploadBatch", "isDuplicate", "createdAt",
 ]
 
@@ -64,6 +65,7 @@ async def export_email_master_csv(
 PROFILE_EMAIL_FIELDS = [
     "fullName", "email", "university", "country", "state", "city",
     "domain", "industry", "designation",
+    "publisher", "journalName", "journalSourceWebsite", "googleScholarLink",
     "sendStatus", "threadId", "messageId", "sentDate",
     "errorMessage", "notes", "retryCount", "createdAt",
 ]

@@ -177,7 +177,8 @@ async def download_emails(
     fields = [
         "fullName", "email", "university", "website", "country", "state",
         "city", "domain", "domain_group", "industry", "designation", "phone",
-        "linkedin", "citation", "mailSource",
+        "linkedin", "citation", "mailSource", "publisher", "journalName",
+        "journalSourceWebsite", "googleScholarLink",
         "uploadedByName", "createdAt",
     ]
     master = service.get_collection(service.COLLECTION)

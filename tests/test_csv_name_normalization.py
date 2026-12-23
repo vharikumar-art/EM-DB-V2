@@ -1,6 +1,7 @@
 import pandas as pd
 
-from app.utils.csv_utils import validate_and_clean_rows
+from app.email_master.model import build_email_master_document
+from app.utils.csv_utils import parse_file_bytes, validate_and_clean_rows
 
 
 def test_upload_removes_leading_honorifics_from_full_name():
@@ -22,3 +23,34 @@ def test_upload_removes_leading_honorifics_from_full_name():
         "Asha Devi",
     ]
     assert invalid_rows == []
+
+
+def test_upload_accepts_publisher_and_journal_fields():
+    csv_bytes = (
+        b"Email,Publisher,Journal Name,Journal Source Website,Google Scholar Link\n"
+        b"author@example.com,Springer Nature,Nature,https://nature.com,"
+        b"https://scholar.google.com/citations?id=author"
+    )
+
+    df = parse_file_bytes(csv_bytes, "authors.csv")
+    valid_rows, invalid_rows = validate_and_clean_rows(df)
+
+    assert invalid_rows == []
+    assert len(valid_rows) == 1
+    row = valid_rows[0]
+    assert row["publisher"] == "Springer Nature"
+    assert row["journalName"] == "Nature"
+    assert row["journalSourceWebsite"] == "https://nature.com"
+    assert row["googleScholarLink"].endswith("id=author")
+
+    document = build_email_master_document(
+        upload_batch="batch_test",
+        is_duplicate=False,
+        uploaded_by="user-1",
+        uploaded_by_name="Test User",
+        row=row,
+    )
+    assert document["publisher"] == "Springer Nature"
+    assert document["journalName"] == "Nature"
+    assert document["journalSourceWebsite"] == "https://nature.com"
+    assert document["googleScholarLink"].endswith("id=author")

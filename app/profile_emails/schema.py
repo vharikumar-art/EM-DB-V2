@@ -14,6 +14,10 @@ class ProfileEmailOut(BaseModel):
     email: str
     university: str = ""
     website: str = ""
+    publisher: str = ""
+    journalName: str = ""
+    journalSourceWebsite: str = ""
+    googleScholarLink: str = ""
     country: str = ""
     state: str = ""
     city: str = ""
